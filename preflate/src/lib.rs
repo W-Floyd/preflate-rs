@@ -75,6 +75,9 @@ pub struct PreflateConfig {
     /// This will slow down processing is isn't necessary if you are already doing end-to-end
     /// verification of the data.
     pub verify_compression: bool,
+
+    /// Analyze and recreate large chunks on worker threads. The output does not depend on it.
+    pub parallel: bool,
 }
 
 impl Default for PreflateConfig {
@@ -85,6 +88,7 @@ impl Default for PreflateConfig {
             plain_text_limit: 128 * 1024 * 1024,
             correction_limit: 128 * 1024 * 1024,
             verify_compression: true,
+            parallel: true,
         }
     }
 }

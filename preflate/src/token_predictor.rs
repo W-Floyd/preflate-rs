@@ -79,6 +79,10 @@ impl TokenPredictor {
         self.params.max_chain
     }
 
+    pub(crate) fn params(&self) -> &TokenPredictorParameters {
+        &self.params
+    }
+
     pub fn escaped(&self) -> bool {
         self.escaped
     }

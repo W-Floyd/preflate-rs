@@ -36,13 +36,13 @@ use crate::{
 
 /// Plain text per speculated segment; warming up each costs WARM_UP_BYTES of hashing.
 #[cfg(not(test))]
-const SEGMENT_LEN: u32 = 1 << 19;
+const SEGMENT_LEN: u32 = 1 << 17;
 #[cfg(test)]
 const SEGMENT_LEN: u32 = 1 << 12;
 
 /// Below this much plain text, starting threads costs more than it saves.
 #[cfg(not(test))]
-const MIN_PLAIN_TEXT: usize = 1 << 20;
+const MIN_PLAIN_TEXT: usize = 1 << 18;
 #[cfg(test)]
 const MIN_PLAIN_TEXT: usize = 0;
 
@@ -232,17 +232,18 @@ fn speculate_segment(
     let start = k * SEGMENT_LEN;
     let end = (start + SEGMENT_LEN).min(total);
 
+    // In a continuation chunk the warm-up reaches into the previous chunk's dictionary,
+    // whose hash chain does not depend on its tokens either.
     let mut predictor = TokenPredictor::new(params);
-    let mut input = PreflateInput::new(plain_text);
-    let base = input.pos();
-    let warm_from = start.saturating_sub(WARM_UP_BYTES);
+    let mut input = PreflateInput::new_at_prefix(plain_text);
+    let prefix = plain_text.prefix().len() as u32;
+    let base = input.pos() + prefix;
+    let warm_from = (prefix + start).saturating_sub(WARM_UP_BYTES);
     input.advance(warm_from);
-    if warm_from > 0 {
-        predictor.start_at(input.pos());
-    }
+    predictor.start_at(input.pos());
     let mut p = warm_from;
-    while p < start {
-        let n = (start - p).min(MAX_UPDATE_HASH_BATCH);
+    while p < prefix + start {
+        let n = (prefix + start - p).min(MAX_UPDATE_HASH_BATCH);
         predictor.skip_hash(n, &mut input);
         p += n;
     }
@@ -255,10 +256,12 @@ fn speculate_segment(
 #[cfg(test)]
 static HITS: AtomicUsize = AtomicUsize::new(0);
 
-/// Every sample must recreate exactly with speculation on, and speculation must be used.
+/// Every sample must recreate exactly with speculation on, whole or in chunks, and
+/// speculation must be used.
 #[test]
 fn recreate_samples_with_oracle() {
-    use crate::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_deflate_stream};
+    use crate::{PreflateConfig, PreflateStreamProcessor, RecreateStreamProcessor};
+    use std::io::Cursor;
 
     let mut files: Vec<_> =
         std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples"))
@@ -268,20 +271,44 @@ fn recreate_samples_with_oracle() {
             .collect();
     files.sort();
 
-    let mut recreated = 0;
+    // streams recreated whole, and in more than one chunk
+    let mut recreated = [0, 0];
     for f in files {
         let data = crate::utils::read_file(&f);
-        let config = PreflateConfig {
-            verify_compression: false,
-            ..PreflateConfig::default()
-        };
-        let Ok((r, plain)) = preflate_whole_deflate_stream(&data, &config) else {
-            continue;
-        };
-        let out = recreate_whole_deflate_stream(plain.text(), &r.corrections).unwrap();
-        assert!(out[..] == data[..r.compressed_size], "{f}");
-        recreated += 1;
+        for (i, plain_text_limit) in [128 << 20, 256 << 10].into_iter().enumerate() {
+            let config = PreflateConfig {
+                verify_compression: false,
+                plain_text_limit,
+                ..PreflateConfig::default()
+            };
+            let mut analyzer = PreflateStreamProcessor::new(&config);
+            let mut recreator = RecreateStreamProcessor::with_config(config);
+            let mut out = Vec::new();
+            let mut start = 0;
+            let mut chunks = 0;
+            while !analyzer.is_done() {
+                // a single block may hold more plain text than the limit
+                let Ok(r) = analyzer.decompress(&data[start..]) else {
+                    break;
+                };
+                start += r.compressed_size;
+                let (chunk, _) = recreator
+                    .recompress(
+                        &mut Cursor::new(analyzer.plain_text().text()),
+                        &r.corrections,
+                    )
+                    .unwrap();
+                out.extend(chunk);
+                chunks += 1;
+                analyzer.shrink_to_dictionary();
+            }
+            assert!(out[..] == data[..start], "{f} limit {plain_text_limit}");
+            if analyzer.is_done() && (i == 0 || chunks > 1) {
+                recreated[i] += 1;
+            }
+        }
     }
-    assert!(recreated > 30);
+    println!("recreated {recreated:?}");
+    assert!(recreated[0] > 30 && recreated[1] > 30, "{recreated:?}");
     assert!(HITS.load(Ordering::Relaxed) > 100_000);
 }

@@ -158,6 +158,7 @@ impl PreflateContainerConfig {
             plain_text_limit: self.chunk_plain_text_limit,
             correction_limit: self.correction_limit,
             verify_compression: self.validate_compression,
+            ..PreflateConfig::default()
         }
     }
 }

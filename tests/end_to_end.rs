@@ -565,7 +565,8 @@ fn generate_text(len: usize) -> Vec<u8> {
 }
 
 /// Parameters are estimated from the first chunk only, so later chunks may not fit them.
-/// Chunked analysis must still succeed wherever whole-stream analysis does.
+/// Chunked analysis must still succeed wherever whole-stream analysis does, and give the
+/// same corrections and stream on worker threads as on one.
 #[test]
 fn chunked_analysis_of_large_stream() {
     let text = generate_text(4 << 20);
@@ -588,39 +589,50 @@ fn chunked_analysis_of_large_stream() {
     std::thread::scope(|scope| {
         for (name, compressed) in &streams {
             scope.spawn(move || {
-                for plain_text_limit in [256 << 10, 1 << 20, 128 << 20] {
-                    let config = PreflateConfig {
-                        plain_text_limit,
-                        ..PreflateConfig::default()
-                    };
-                    let mut analyzer = PreflateStreamProcessor::new(&config);
-                    let mut recreator = RecreateStreamProcessor::with_config(config);
-                    let mut recreated = Vec::new();
-                    let mut start = 0;
-                    let mut done = true;
-                    while !analyzer.is_done() {
-                        let r = match analyzer.decompress(&compressed[start..]) {
-                            Ok(r) => r,
-                            // a single block holds more plain text than the limit
-                            Err(e) if e.exit_code() == ExitCode::PlainTextLimit => {
-                                done = false;
-                                break;
-                            }
-                            Err(e) => panic!("{name} limit {plain_text_limit}: {e:?}"),
+                for plain_text_limit in [256 << 10, 1 << 20, 3 << 19, 128 << 20] {
+                    let mut chunks = Vec::new();
+                    for parallel in [true, false] {
+                        let config = PreflateConfig {
+                            plain_text_limit,
+                            parallel,
+                            ..PreflateConfig::default()
                         };
-                        start += r.compressed_size;
-                        let (out, _) = recreator
-                            .recompress(
-                                &mut Cursor::new(analyzer.plain_text().text()),
-                                &r.corrections,
-                            )
-                            .unwrap();
-                        recreated.extend(out);
-                        analyzer.shrink_to_dictionary();
+                        let mut analyzer = PreflateStreamProcessor::new(&config);
+                        let mut recreator = RecreateStreamProcessor::with_config(config);
+                        let mut recreated = Vec::new();
+                        let mut corrections = Vec::new();
+                        let mut start = 0;
+                        let mut done = true;
+                        while !analyzer.is_done() {
+                            let r = match analyzer.decompress(&compressed[start..]) {
+                                Ok(r) => r,
+                                // a single block holds more plain text than the limit
+                                Err(e) if e.exit_code() == ExitCode::PlainTextLimit => {
+                                    done = false;
+                                    break;
+                                }
+                                Err(e) => panic!("{name} limit {plain_text_limit}: {e:?}"),
+                            };
+                            start += r.compressed_size;
+                            let (out, _) = recreator
+                                .recompress(
+                                    &mut Cursor::new(analyzer.plain_text().text()),
+                                    &r.corrections,
+                                )
+                                .unwrap();
+                            recreated.extend(out);
+                            corrections.push(r.corrections);
+                            analyzer.shrink_to_dictionary();
+                        }
+                        assert!(
+                            !done || recreated == *compressed,
+                            "{name} limit {plain_text_limit} parallel {parallel}"
+                        );
+                        chunks.push(corrections);
                     }
                     assert!(
-                        !done || recreated == *compressed,
-                        "{name} limit {plain_text_limit}"
+                        chunks[0] == chunks[1],
+                        "{name} limit {plain_text_limit}: corrections depend on threads"
                     );
                 }
             });

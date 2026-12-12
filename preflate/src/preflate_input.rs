@@ -167,6 +167,11 @@ impl<'a> PreflateInput<'a> {
         }
     }
 
+    /// Starts at the beginning of the prefix instead of the text.
+    pub(crate) fn new_at_prefix(v: &'a PlainText) -> Self {
+        PreflateInput { data: v, pos: 0 }
+    }
+
     pub(crate) fn available_history(&self) -> u32 {
         self.pos as u32
     }

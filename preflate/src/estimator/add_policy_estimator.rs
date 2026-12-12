@@ -98,6 +98,13 @@ impl DictionaryAddPolicy {
             }
         }
     }
+
+    /// `AddFirst(n)` only records the longest fully added match whose inside was referenced,
+    /// a lower bound on the compressor's limit. Only zlib's fast levels cap insertion like this,
+    /// at 6 or less, so a higher bound may just as well be `AddAll` with too little evidence.
+    pub fn may_be_add_all(self) -> bool {
+        matches!(self, DictionaryAddPolicy::AddFirst(n) if n > 6)
+    }
 }
 
 /// Check if the match is crossing the 32k boundary as which happens

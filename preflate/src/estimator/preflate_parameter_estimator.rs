@@ -92,6 +92,16 @@ pub fn estimate_preflate_parameters(
     deflate_contents: &DeflateContents,
     plain_text: &PlainText,
 ) -> Result<TokenPredictorParameters> {
+    estimate_preflate_parameters_with(deflate_contents, plain_text, None)
+}
+
+/// Like `estimate_preflate_parameters`, but with `add_policy` instead of the estimated one
+/// if given.
+pub fn estimate_preflate_parameters_with(
+    deflate_contents: &DeflateContents,
+    plain_text: &PlainText,
+    add_policy: Option<DictionaryAddPolicy>,
+) -> Result<TokenPredictorParameters> {
     let info = extract_preflate_info(&deflate_contents.blocks);
 
     let preflate_strategy = estimate_preflate_strategy(&info);
@@ -121,7 +131,7 @@ pub fn estimate_preflate_parameters(
 
     let window_bits = estimate_preflate_window_bits(info.max_dist);
     let mem_level = estimate_preflate_mem_level(info.max_tokens_per_block);
-    let add_policy = estimate_add_policy(&deflate_contents.blocks);
+    let add_policy = add_policy.unwrap_or_else(|| estimate_add_policy(&deflate_contents.blocks));
 
     //let hash_shift = 5;
     //let hash_mask = 32767;

@@ -29,12 +29,19 @@ use crate::{
 
 const VERIFY: bool = false;
 
+/// Hop count that instead announces an explicit distance, for references the hash chain cannot
+/// reach because the parameters do not fit this part of the stream (they are estimated from the
+/// first chunk only). Real hop counts stay below it, since the chain walk stops at 0xffff.
+const DIST_ESCAPE: u32 = 0x10000;
+
 pub struct TokenPredictor {
     state: Box<dyn HashChainHolder>,
     params: TokenPredictorParameters,
     pending_reference: Option<DeflateTokenReference>,
     max_token_count: u32,
     oracle: Option<Oracle>,
+    /// whether any reference so far was encoded with `DIST_ESCAPE`
+    escaped: bool,
 }
 
 impl std::fmt::Debug for TokenPredictor {
@@ -57,6 +64,7 @@ impl TokenPredictor {
             pending_reference: None,
             max_token_count: params.max_token_count.into(),
             oracle: None,
+            escaped: false,
         }
     }
 
@@ -65,6 +73,70 @@ impl TokenPredictor {
         let mut c = DebugHash::default();
         self.state.checksum(&mut c);
         c
+    }
+
+    pub fn max_chain(&self) -> u32 {
+        self.params.max_chain
+    }
+
+    pub fn escaped(&self) -> bool {
+        self.escaped
+    }
+
+    /// Carries over escapes made by the predictors of earlier segments.
+    pub(crate) fn add_escaped(&mut self, escaped: bool) {
+        self.escaped |= escaped;
+    }
+
+    /// Encodes the hops to `target` along the hash chain, or `DIST_ESCAPE` and the distance.
+    fn encode_dist<D: PredictionEncoder>(
+        &mut self,
+        codec: &mut D,
+        correction: CodecCorrection,
+        min_hops: u32,
+        target: &DeflateTokenReference,
+        input: &PreflateInput,
+    ) -> Result<()> {
+        match self.state.calculate_hops(target, input) {
+            Ok(hops) => codec.encode_correction(correction, hops - min_hops),
+            Err(e) if e.exit_code() == ExitCode::MatchNotFound => {
+                self.escaped = true;
+                codec.encode_correction(correction, DIST_ESCAPE);
+                codec.encode_correction(correction, target.dist());
+            }
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
+
+    /// Inverse of `encode_dist`; with `min_hops == 0`, zero hops keeps `predicted_dist`.
+    fn decode_dist<D: PredictionDecoder>(
+        &self,
+        codec: &mut D,
+        correction: CodecCorrection,
+        min_hops: u32,
+        len: u32,
+        predicted_dist: u32,
+        input: &PreflateInput,
+    ) -> Result<u32> {
+        let v = codec.decode_correction(correction)?;
+        if v == 0 && min_hops == 0 {
+            return Ok(predicted_dist);
+        }
+        if v == DIST_ESCAPE {
+            let dist = codec.decode_correction(correction)?;
+            if dist == 0 || dist > input.bytes_before() || dist > 32768 {
+                return err_exit_code(ExitCode::InvalidPredictionData, "Invalid escaped distance");
+            }
+            return Ok(dist);
+        }
+        let hops = v.checked_add(min_hops).ok_or_else(|| {
+            PreflateError::new(
+                ExitCode::InvalidPredictionData,
+                "Reference hop count overflow",
+            )
+        })?;
+        self.state.hop_match(len, hops, input)
     }
 
     /// in the case where we are processing a continuation, we need to
@@ -295,30 +367,27 @@ impl TokenPredictor {
                     );
 
                     if predicted_ref.len() != target_ref.len() {
-                        let rematch =
-                            self.state
-                                .calculate_hops(target_ref, input)
-                                .with_context(|| {
-                                    format!(
-                                        "calculate_hops p={:?}, t={:?}",
-                                        predicted_ref, target_ref
-                                    )
-                                })?;
-                        codec.encode_correction(
+                        self.encode_dist(
+                            codec,
                             CodecCorrection::DistAfterLenCorrection,
-                            rematch - 1,
-                        );
+                            1,
+                            target_ref,
+                            input,
+                        )
+                        .with_context(|| {
+                            format!("calculate_hops p={:?}, t={:?}", predicted_ref, target_ref)
+                        })?;
                     } else if target_ref.dist() != predicted_ref.dist() {
-                        let rematch =
-                            self.state
-                                .calculate_hops(target_ref, input)
-                                .with_context(|| {
-                                    format!(
-                                        "calculate_hops p={:?}, t={:?}",
-                                        predicted_ref, target_ref
-                                    )
-                                })?;
-                        codec.encode_correction(CodecCorrection::DistOnlyCorrection, rematch);
+                        self.encode_dist(
+                            codec,
+                            CodecCorrection::DistOnlyCorrection,
+                            0,
+                            target_ref,
+                            input,
+                        )
+                        .with_context(|| {
+                            format!("calculate_hops p={:?}, t={:?}", predicted_ref, target_ref)
+                        })?;
                     } else {
                         codec.encode_correction(CodecCorrection::DistOnlyCorrection, 0);
                     }
@@ -460,31 +529,29 @@ impl TokenPredictor {
             }
 
             if new_len != predicted_ref.len() {
-                let hops = codec
-                    .decode_correction(CodecCorrection::DistAfterLenCorrection)?
-                    .checked_add(1)
-                    .ok_or_else(|| {
-                        PreflateError::new(
-                            ExitCode::InvalidPredictionData,
-                            "Reference hop count overflow",
-                        )
-                    })?;
-
-                predicted_ref = DeflateTokenReference::new(
-                    new_len,
-                    self.state
-                        .hop_match(new_len, hops, input)
-                        .with_context(|| format!("hop_match l={} {:?}", new_len, predicted_ref))?,
-                );
+                let dist = self
+                    .decode_dist(
+                        codec,
+                        CodecCorrection::DistAfterLenCorrection,
+                        1,
+                        new_len,
+                        predicted_ref.dist(),
+                        input,
+                    )
+                    .with_context(|| format!("hop_match l={} {:?}", new_len, predicted_ref))?;
+                predicted_ref = DeflateTokenReference::new(new_len, dist);
             } else {
-                let hops = codec.decode_correction(CodecCorrection::DistOnlyCorrection)?;
-                if hops != 0 {
-                    let new_dist = self
-                        .state
-                        .hop_match(predicted_ref.len(), hops, input)
-                        .with_context(|| format!("recalculate_distance token {}", tokens.len()))?;
-                    predicted_ref = DeflateTokenReference::new(new_len, new_dist);
-                }
+                let dist = self
+                    .decode_dist(
+                        codec,
+                        CodecCorrection::DistOnlyCorrection,
+                        0,
+                        new_len,
+                        predicted_ref.dist(),
+                        input,
+                    )
+                    .with_context(|| format!("recalculate_distance token {}", tokens.len()))?;
+                predicted_ref = DeflateTokenReference::new(new_len, dist);
             }
 
             self.commit_token(&DeflateToken::Reference(predicted_ref), input);
@@ -633,10 +700,9 @@ impl TokenPredictor {
             }
         }
 
-        err_exit_code(
-            ExitCode::PredictionFailure,
-            format!("Didnt find a match {:?}", match_token).as_str(),
-        )
+        // The parameters do not fit here (see DIST_ESCAPE): predict the shortest match, and
+        // the length and distance corrections carry the rest.
+        Ok(DeflateTokenReference::new(MIN_MATCH, 1))
     }
 
     pub(crate) fn commit_token(&mut self, token: &DeflateToken, input: &mut PreflateInput) {

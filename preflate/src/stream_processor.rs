@@ -16,12 +16,13 @@ use crate::{
     cabac_codec::{PredictionDecoderCabac, PredictionEncoderCabac},
     deflate::{
         deflate_constants::{MAX_BLOCKS_PER_CHUNK, MAX_MATCH},
-        deflate_reader::DeflateParser,
+        deflate_reader::{DeflateContents, DeflateParser},
         deflate_token::{DeflateToken, DeflateTokenBlock, DeflateTokenBlockType},
         deflate_writer::DeflateWriter,
     },
+    estimator::add_policy_estimator::DictionaryAddPolicy,
     estimator::preflate_parameter_estimator::{
-        TokenPredictorParameters, estimate_preflate_parameters,
+        TokenPredictorParameters, estimate_preflate_parameters, estimate_preflate_parameters_with,
     },
     preflate_error::{AddContext, ExitCode, PreflateError},
     preflate_input::{PlainText, PreflateInput},
@@ -36,6 +37,12 @@ use crate::{
 /// byte (0x00 or 0x01 in practice), so they are rejected here instead of being misinterpreted.
 pub(crate) const RECONSTRUCTION_DATA_VERSION: u8 = 0x81;
 
+/// Version for records whose corrections may contain explicit distances (`DIST_ESCAPE` in
+/// token_predictor.rs). Written when the stream continues past the first chunk or the first
+/// chunk needed one, so releases that cannot decode them reject the record up front. Records
+/// without escapes decode the same under both versions.
+pub(crate) const RECONSTRUCTION_DATA_VERSION_ESCAPES: u8 = 0x82;
+
 /// the data required to reconstruct the deflate stream exactly the way that it was
 #[derive(Encode, Decode)]
 struct ReconstructionData {
@@ -44,15 +51,23 @@ struct ReconstructionData {
 }
 
 impl ReconstructionData {
+    #[cfg(test)]
     pub fn write(&self) -> Vec<u8> {
-        let mut data = vec![RECONSTRUCTION_DATA_VERSION];
+        self.write_version(RECONSTRUCTION_DATA_VERSION)
+    }
+
+    fn write_version(&self, version: u8) -> Vec<u8> {
+        let mut data = vec![version];
         data.extend_from_slice(&bitcode::encode(self));
         data
     }
 
     pub fn read(data: &[u8]) -> Result<Self> {
         let result: Self = match data.split_first() {
-            Some((&RECONSTRUCTION_DATA_VERSION, payload)) => {
+            Some((&version, payload))
+                if version == RECONSTRUCTION_DATA_VERSION
+                    || version == RECONSTRUCTION_DATA_VERSION_ESCAPES =>
+            {
                 bitcode::decode(payload).map_err(|e| {
                     PreflateError::new(
                         ExitCode::InvalidCompressedWrapper,
@@ -63,7 +78,7 @@ impl ReconstructionData {
             Some((&version, _)) => Err(PreflateError::new(
                 ExitCode::InvalidCompressedWrapper,
                 format!(
-                    "unsupported corrections version {version:#04x}, expected {RECONSTRUCTION_DATA_VERSION:#04x}"
+                    "unsupported corrections version {version:#04x}, expected {RECONSTRUCTION_DATA_VERSION:#04x} or {RECONSTRUCTION_DATA_VERSION_ESCAPES:#04x}"
                 )
                 .as_str(),
             )),
@@ -181,6 +196,73 @@ impl PreflateStreamProcessor {
         self.parser.detach_plain_text()
     }
 
+    fn check_max_chain(&self, params: &TokenPredictorParameters) -> Result<()> {
+        if params.max_chain > self.max_chain_length {
+            return Err(PreflateError::new(
+                ExitCode::NoCompressionCandidates,
+                format!(
+                    "max_chain {} is larger than configured max_chain_length {}",
+                    params.max_chain, self.max_chain_length
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An estimated `AddFirst(n)` also selects zlib's greedy settings, so mistaking an `AddAll`
+    /// compressor for it costs a lot. Returns `AddAll` parameters if they predict the start of
+    /// the chunk better. Both are judged, and `AddAll` estimated, on the first MiB only, which
+    /// costs a little precision but keeps the extra analysis small.
+    fn add_all_if_better(
+        &self,
+        params: &TokenPredictorParameters,
+        contents: &mut DeflateContents,
+        effort: &mut Option<u64>,
+    ) -> Result<Option<TokenPredictorParameters>> {
+        const SAMPLE_BYTES: usize = 1 << 20;
+
+        let mut sample_len = 0;
+        let mut sample_blocks = 0;
+        while sample_len < SAMPLE_BYTES && sample_blocks < contents.blocks.len() {
+            sample_len += block_plain_len(&contents.blocks[sample_blocks]) as usize;
+            sample_blocks += 1;
+        }
+        let sample_text =
+            PlainText::new_with_data(self.parser.plain_text().text()[..sample_len].to_vec());
+
+        let rest = contents.blocks.split_off(sample_blocks);
+        let alt = self.add_all_is_better(params, contents, &sample_text, effort);
+        contents.blocks.extend(rest);
+        alt
+    }
+
+    fn add_all_is_better(
+        &self,
+        params: &TokenPredictorParameters,
+        sample: &DeflateContents,
+        sample_text: &PlainText,
+        effort: &mut Option<u64>,
+    ) -> Result<Option<TokenPredictorParameters>> {
+        charge_effort(effort, (sample_text.len() as u64).saturating_mul(6))?;
+        let Ok(alt) = estimate_preflate_parameters_with(
+            sample,
+            sample_text,
+            Some(DictionaryAddPolicy::AddAll),
+        ) else {
+            return Ok(None);
+        };
+        if self.check_max_chain(&alt).is_err() {
+            return Ok(None);
+        }
+        let alt_len = predict_corrections(&alt, &sample.blocks, sample_text, effort)?
+            .1
+            .len();
+        let len = predict_corrections(params, &sample.blocks, sample_text, effort)?
+            .1
+            .len();
+        Ok((alt_len < len).then_some(alt))
+    }
+
     /// decompresses a deflate stream and returns the plaintext and cabac_encoded data that can be used to reconstruct it
     pub fn decompress(&mut self, compressed_data: &[u8]) -> Result<PreflateStreamChunkResult> {
         let mut effort = self.remaining_effort;
@@ -195,7 +277,7 @@ impl PreflateStreamProcessor {
         compressed_data: &[u8],
         effort: &mut Option<u64>,
     ) -> Result<PreflateStreamChunkResult> {
-        let contents = self.parser.parse_with_effort(compressed_data, effort)?;
+        let mut contents = self.parser.parse_with_effort(compressed_data, effort)?;
 
         if self.predictor.is_none() {
             // Up to six hash-table candidates traverse the plaintext in the estimator.
@@ -205,13 +287,11 @@ impl PreflateStreamProcessor {
             )?;
         }
 
-        let mut cabac_encoded = Vec::new();
-
-        let mut cabac_encoder =
-            PredictionEncoderCabac::new(VP8Writer::new(&mut cabac_encoded).unwrap());
-
         if let Some(predictor) = &mut self.predictor {
-            charge_prediction_effort(effort, &contents.blocks, self.max_chain_length)?;
+            let mut cabac_encoded = Vec::new();
+            let mut cabac_encoder =
+                PredictionEncoderCabac::new(VP8Writer::new(&mut cabac_encoded).unwrap());
+            charge_prediction_effort(effort, &contents.blocks, predictor.max_chain())?;
             let mut input = PreflateInput::new(&self.parser.plain_text());
 
             // we are missing the last couple hashes in the dictionary since we didn't
@@ -261,29 +341,18 @@ impl PreflateStreamProcessor {
                 blocks: contents.blocks,
             })
         } else {
-            let params =
-                estimate_preflate_parameters(&contents, &self.parser.plain_text()).context()?;
-
-            if params.max_chain > self.max_chain_length {
-                return Err(PreflateError::new(
-                    ExitCode::NoCompressionCandidates,
-                    format!(
-                        "max_chain {} is larger than configured max_chain_length {}",
-                        params.max_chain, self.max_chain_length
-                    ),
-                ));
+            let mut params =
+                estimate_preflate_parameters(&contents, self.parser.plain_text()).context()?;
+            self.check_max_chain(&params)?;
+            if params.add_policy.may_be_add_all()
+                && let Some(alt) = self.add_all_if_better(&params, &mut contents, effort)?
+            {
+                params = alt;
             }
 
-            charge_prediction_effort(effort, &contents.blocks, params.max_chain)?;
+            let (token_predictor, cabac_encoded) =
+                predict_corrections(&params, &contents.blocks, self.parser.plain_text(), effort)?;
 
-            let token_predictor = predict_blocks_parallel(
-                &contents.blocks,
-                &params,
-                &mut cabac_encoder,
-                self.parser.plain_text(),
-            )?;
-
-            cabac_encoder.finish();
             if cabac_encoded.len() > self.correction_limit {
                 return Err(PreflateError::new(
                     ExitCode::InvalidPredictionData,
@@ -295,7 +364,11 @@ impl PreflateStreamProcessor {
                 parameters: params,
                 corrections: cabac_encoded,
             }
-            .write();
+            .write_version(if token_predictor.escaped() || !self.parser.is_done() {
+                RECONSTRUCTION_DATA_VERSION_ESCAPES
+            } else {
+                RECONSTRUCTION_DATA_VERSION
+            });
             if reconstruction_data.len() > self.correction_limit {
                 return Err(PreflateError::new(
                     ExitCode::InvalidPredictionData,
@@ -500,6 +573,25 @@ fn encode_mispredictions(
     predict_blocks(&deflate.blocks, &mut token_predictor, encoder, &mut input)?;
 
     Ok(())
+}
+
+/// Predicts `blocks` from the start of `plain_text`, returning the predictor to continue with
+/// and the corrections.
+fn predict_corrections(
+    params: &TokenPredictorParameters,
+    blocks: &[DeflateTokenBlock],
+    plain_text: &PlainText,
+    effort: &mut Option<u64>,
+) -> Result<(TokenPredictor, Vec<u8>)> {
+    charge_prediction_effort(effort, blocks, params.max_chain)?;
+
+    let mut corrections = Vec::new();
+    let mut encoder = PredictionEncoderCabac::new(VP8Writer::new(&mut corrections).unwrap());
+    let token_predictor = predict_blocks_parallel(blocks, params, &mut encoder, plain_text)?;
+    encoder.finish();
+    drop(encoder);
+
+    Ok((token_predictor, corrections))
 }
 
 fn predict_blocks(
@@ -762,11 +854,13 @@ fn predict_blocks_segmented(
     }
 
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<std::sync::Mutex<Option<Result<(RecordingEncoder, Option<TokenPredictor>)>>>> =
-        segments
-            .iter()
-            .map(|_| std::sync::Mutex::new(None))
-            .collect();
+    #[allow(clippy::type_complexity)]
+    let results: Vec<
+        std::sync::Mutex<Option<Result<(RecordingEncoder, bool, Option<TokenPredictor>)>>>,
+    > = segments
+        .iter()
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
 
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads.min(segments.len()))
@@ -780,7 +874,9 @@ fn predict_blocks_segmented(
                         let (first, end) = segments[k];
                         let r =
                             predict_segment(blocks, &block_start, first, end, params, plain_text)
-                                .map(|(rec, p)| (rec, (end == blocks.len()).then_some(p)));
+                                .map(|(rec, p)| {
+                                    (rec, p.escaped(), (end == blocks.len()).then_some(p))
+                                });
                         *results[k].lock().unwrap() = Some(r);
                     }
                 })
@@ -794,12 +890,16 @@ fn predict_blocks_segmented(
     });
 
     let mut last_predictor = None;
+    let mut escaped = false;
     for r in results {
-        let (recorder, predictor) = r.into_inner().unwrap().unwrap()?;
+        let (recorder, segment_escaped, predictor) = r.into_inner().unwrap().unwrap()?;
         recorder.replay(encoder);
+        escaped |= segment_escaped;
         last_predictor = predictor;
     }
-    Ok(last_predictor.unwrap())
+    let mut last_predictor = last_predictor.unwrap();
+    last_predictor.add_escaped(escaped);
+    Ok(last_predictor)
 }
 
 #[cfg(test)]
@@ -964,12 +1064,21 @@ fn reconstruction_data_version() {
     let (r, plain_text) = preflate_whole_deflate_stream(&v, &PreflateConfig::default()).unwrap();
     assert_eq!(r.corrections[0], RECONSTRUCTION_DATA_VERSION);
 
+    // later chunks may need escapes, and their version is fixed by the first
+    let mut chunked = PreflateStreamProcessor::new(&PreflateConfig {
+        plain_text_limit: 64 << 10,
+        ..PreflateConfig::default()
+    });
+    let first = chunked.decompress(&v).unwrap();
+    assert!(!chunked.is_done());
+    assert_eq!(first.corrections[0], RECONSTRUCTION_DATA_VERSION_ESCAPES);
+
     let parsed = ReconstructionData::read(&r.corrections).unwrap();
 
     // blobs written before the version byte existed are plain bitcode
     let unversioned = bitcode::encode(&parsed);
     let mut wrong_version = r.corrections.clone();
-    wrong_version[0] = RECONSTRUCTION_DATA_VERSION + 1;
+    wrong_version[0] = RECONSTRUCTION_DATA_VERSION_ESCAPES + 1;
 
     for bad in [&unversioned[..], &wrong_version[..], &[]] {
         let e = recreate_whole_deflate_stream(plain_text.text(), bad).unwrap_err();
@@ -993,6 +1102,52 @@ fn verify_roundtrip_adobe_tail3() {
 
     assert_eq!(r.compressed_size, v.len());
     assert!(v == recompressed);
+}
+
+/// Parameters estimated from the first chunk may not fit later ones. Even parameters that keep
+/// real matches out of the hash chain must roundtrip.
+#[test]
+fn verify_mismatched_parameters_roundtrip() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    use crate::estimator::add_policy_estimator::DictionaryAddPolicy;
+
+    let changes: [fn(&mut TokenPredictorParameters); 5] = [
+        |p| p.window_bits = 9,
+        |p| p.add_policy = DictionaryAddPolicy::AddFirst(4),
+        |p| p.add_policy = DictionaryAddPolicy::AddFirstAndLast(4),
+        |p| p.add_policy = DictionaryAddPolicy::AddFirstExcept4kBoundary,
+        |p| p.add_policy = DictionaryAddPolicy::AddFirstWith32KBoundary,
+    ];
+
+    for file in [
+        "compressed_zlib_level9.deflate",
+        "compressed_libdeflate_level6.deflate",
+    ] {
+        let v = crate::utils::read_file(file);
+        let (contents, plain_text) = parse_deflate_whole(&v).unwrap();
+        let estimated = estimate_preflate_parameters(&contents, &plain_text).unwrap();
+
+        for (i, change) in changes.iter().enumerate() {
+            let mut params = estimated;
+            change(&mut params);
+
+            let mut corrections = Vec::new();
+            let mut encoder =
+                PredictionEncoderCabac::new(VP8Writer::new(&mut corrections).unwrap());
+            encode_mispredictions(&contents, &plain_text, &params, &mut encoder)
+                .unwrap_or_else(|e| panic!("{file} change {i}: {e:?}"));
+            encoder.finish();
+            drop(encoder);
+
+            let mut decoder =
+                PredictionDecoderCabac::new(VP8Reader::new(Cursor::new(&corrections)).unwrap())
+                    .unwrap();
+            let mut input = PreflateInput::new(&plain_text);
+            let (recompressed, _) = decode_mispredictions(&params, &mut input, &mut decoder)
+                .unwrap_or_else(|e| panic!("{file} change {i}: {e:?}"));
+            assert!(recompressed == v, "{file} change {i}");
+        }
+    }
 }
 
 #[cfg(test)]

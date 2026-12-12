@@ -17,7 +17,11 @@ use libdeflate_sys::{libdeflate_alloc_compressor, libdeflate_deflate_compress};
 use preflate_container::{
     PreflateContainerConfig, PreflateContainerProcessor, ProcessBuffer, RecreateContainerProcessor,
 };
-use preflate_rs::{PreflateConfig, preflate_whole_deflate_stream, recreate_whole_deflate_stream};
+use preflate_rs::{
+    ExitCode, PreflateConfig, PreflateStreamProcessor, RecreateStreamProcessor,
+    preflate_whole_deflate_stream, recreate_whole_deflate_stream,
+};
+use std::io::Cursor;
 
 #[cfg(test)]
 pub fn read_file(filename: &str) -> Vec<u8> {
@@ -370,8 +374,6 @@ fn compression_benchmark_overhead_size() {
         miniz_oxide::deflate::compress_to_vec(v, level as u8)
     }
 
-    use preflate_rs::ExitCode;
-
     struct BenchmarkResult {
         name: &'static str,
         compress_fn: fn(&[u8], i32) -> Vec<u8>,
@@ -531,4 +533,97 @@ fn compression_benchmark_overhead_size() {
             i.name
         );
     }
+}
+
+/// Deterministic word/number text with few long repeats, so a chunk's references give
+/// weak evidence about which match lengths the compressor adds to its dictionary.
+fn generate_text(len: usize) -> Vec<u8> {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    let words: Vec<Vec<u8>> = (0..512)
+        .map(|_| {
+            let n = 2 + next() % 9;
+            (0..n).map(|_| b'a' + (next() % 26) as u8).collect()
+        })
+        .collect();
+    let mut v = Vec::with_capacity(len + 32);
+    while v.len() < len {
+        if next() % 5 == 0 {
+            v.extend_from_slice(format!("{} ", next() % 100_000).as_bytes());
+        } else {
+            v.extend_from_slice(&words[(next() % 512) as usize]);
+            v.push(if next() % 12 == 0 { b'\n' } else { b' ' });
+        }
+    }
+    v.truncate(len);
+    v
+}
+
+/// Parameters are estimated from the first chunk only, so later chunks may not fit them.
+/// Chunked analysis must still succeed wherever whole-stream analysis does.
+#[test]
+fn chunked_analysis_of_large_stream() {
+    let text = generate_text(4 << 20);
+    let mut streams = Vec::new();
+    for level in 1..=9 {
+        let z = libzsys_compress(&text, level, Strategy::Default);
+        streams.push((format!("zlib {level}"), z[2..z.len() - 4].to_vec()));
+        let z = libngzsys_compress(&text, level);
+        streams.push((format!("zlib-ng {level}"), z[2..z.len() - 4].to_vec()));
+        let m = miniz_oxide::deflate::compress_to_vec(&text, level as u8);
+        streams.push((format!("miniz {level}"), m));
+    }
+    for level in 1..=12 {
+        streams.push((
+            format!("libdeflate {level}"),
+            libdeflate_compress(&text, level),
+        ));
+    }
+
+    std::thread::scope(|scope| {
+        for (name, compressed) in &streams {
+            scope.spawn(move || {
+                for plain_text_limit in [256 << 10, 1 << 20, 128 << 20] {
+                    let config = PreflateConfig {
+                        plain_text_limit,
+                        ..PreflateConfig::default()
+                    };
+                    let mut analyzer = PreflateStreamProcessor::new(&config);
+                    let mut recreator = RecreateStreamProcessor::with_config(config);
+                    let mut recreated = Vec::new();
+                    let mut start = 0;
+                    let mut done = true;
+                    while !analyzer.is_done() {
+                        let r = match analyzer.decompress(&compressed[start..]) {
+                            Ok(r) => r,
+                            // a single block holds more plain text than the limit
+                            Err(e) if e.exit_code() == ExitCode::PlainTextLimit => {
+                                done = false;
+                                break;
+                            }
+                            Err(e) => panic!("{name} limit {plain_text_limit}: {e:?}"),
+                        };
+                        start += r.compressed_size;
+                        let (out, _) = recreator
+                            .recompress(
+                                &mut Cursor::new(analyzer.plain_text().text()),
+                                &r.corrections,
+                            )
+                            .unwrap();
+                        recreated.extend(out);
+                        analyzer.shrink_to_dictionary();
+                    }
+                    assert!(
+                        !done || recreated == *compressed,
+                        "{name} limit {plain_text_limit}"
+                    );
+                }
+            });
+        }
+    });
 }

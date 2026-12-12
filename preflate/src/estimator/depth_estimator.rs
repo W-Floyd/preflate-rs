@@ -12,7 +12,7 @@ use crate::{
 
 use super::add_policy_estimator::DictionaryAddPolicy;
 
-pub trait HashTableDepthEstimator {
+pub trait HashTableDepthEstimator: Send {
     fn update_hash(&mut self, add_policy: DictionaryAddPolicy, input: &PreflateInput, length: u32);
 
     /// sees how many matches we need to walk to reach match_pos, which we
@@ -189,7 +189,7 @@ impl<H: HashImplementation> HashTableDepthEstimatorImpl<H> {
     }
 }
 
-impl<H: HashImplementation> HashTableDepthEstimator for HashTableDepthEstimatorImpl<H> {
+impl<H: HashImplementation + Send> HashTableDepthEstimator for HashTableDepthEstimatorImpl<H> {
     fn update_hash(&mut self, add_policy: DictionaryAddPolicy, input: &PreflateInput, length: u32) {
         self.add_policy = add_policy;
         add_policy.update_hash(
@@ -341,58 +341,82 @@ pub fn new_depth_estimator(hash_algorithm: HashAlgorithm) -> Box<dyn HashTableDe
     }
 }
 
-fn update_candidate_hashes(
-    length: u32,
-    candidates: &mut Vec<Box<dyn HashTableDepthEstimator>>,
-    add_policy: DictionaryAddPolicy,
-    input: &mut PreflateInput,
-) {
-    for i in candidates {
-        i.update_hash(add_policy, &input, length);
-    }
-
-    input.advance(length);
-}
+/// Below this much plain text, starting threads costs more than it saves.
+const PARALLEL_MIN_PLAIN_TEXT: usize = 1 << 20;
 
 /// Runs all the candidates against the compression stream to see which one
-/// does best. The candidates are updated in place and removed if the hash
-/// chain goes above the limit.
+/// does best. Candidates whose hash chain goes above the limit are removed.
+///
+/// Candidates share no state, so each runs on its own thread; the survivors keep their order.
 pub fn run_depth_candidates(
     add_policy: DictionaryAddPolicy,
     deflate: &DeflateContents,
     plain_text: &PlainText,
     candidates: &mut Vec<Box<dyn HashTableDepthEstimator>>,
 ) {
+    let keep: Vec<bool> = if candidates.len() > 1 && plain_text.len() >= PARALLEL_MIN_PLAIN_TEXT {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = candidates
+                .iter_mut()
+                .map(|c| {
+                    s.spawn(move || {
+                        run_depth_candidate(add_policy, deflate, plain_text, c.as_mut())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        })
+    } else {
+        candidates
+            .iter_mut()
+            .map(|c| run_depth_candidate(add_policy, deflate, plain_text, c.as_mut()))
+            .collect()
+    };
+
+    let mut keep = keep.into_iter();
+    candidates.retain(|_| keep.next().unwrap());
+}
+
+/// Returns false as soon as the candidate rules itself out.
+fn run_depth_candidate(
+    add_policy: DictionaryAddPolicy,
+    deflate: &DeflateContents,
+    plain_text: &PlainText,
+    candidate: &mut dyn HashTableDepthEstimator,
+) -> bool {
     let mut input = PreflateInput::new(&plain_text);
 
-    for (_i, b) in deflate.blocks.iter().enumerate() {
+    for b in deflate.blocks.iter() {
         match &b.block_type {
             DeflateTokenBlockType::Stored { uncompressed, .. } => {
                 for _i in 0..uncompressed.len() {
-                    update_candidate_hashes(1, candidates, add_policy, &mut input);
+                    candidate.update_hash(add_policy, &input, 1);
+                    input.advance(1);
                 }
             }
             DeflateTokenBlockType::Huffman { tokens, .. } => {
-                for (_j, t) in tokens.iter().enumerate() {
+                for t in tokens.iter() {
                     match t {
                         DeflateToken::Literal(_) => {
-                            update_candidate_hashes(1, candidates, add_policy, &mut input);
+                            candidate.update_hash(add_policy, &input, 1);
+                            input.advance(1);
                         }
                         &DeflateToken::Reference(token) => {
-                            candidates.retain_mut(|c| c.match_depth(token, &input));
-
-                            update_candidate_hashes(
-                                token.len(),
-                                candidates,
-                                add_policy,
-                                &mut input,
-                            );
+                            if !candidate.match_depth(token, &input) {
+                                return false;
+                            }
+                            candidate.update_hash(add_policy, &input, token.len());
+                            input.advance(token.len());
                         }
                     }
                 }
             }
         }
     }
+    true
 }
 
 #[test]

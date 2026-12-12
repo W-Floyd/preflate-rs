@@ -448,12 +448,16 @@ impl RecreateStreamProcessor {
             let mut cabac_decoder =
                 PredictionDecoderCabac::new(VP8Reader::new(Cursor::new(r.corrections))?)?;
 
-            let blocks = recreate_blocks(
-                &mut predictor,
-                &mut cabac_decoder,
-                &mut self.writer,
-                &mut input,
-            )
+            let plain_text = &self.plain_text;
+            let writer = &mut self.writer;
+            let blocks = std::thread::scope(|s| {
+                let (oracle, _stop) = crate::oracle::start(s, &r.parameters, plain_text).unzip();
+                predictor.set_oracle(oracle);
+                let blocks =
+                    recreate_blocks(&mut predictor, &mut cabac_decoder, writer, &mut input);
+                predictor.set_oracle(None);
+                blocks
+            })
             .context()?;
 
             self.predictor = Some(predictor);
@@ -524,14 +528,17 @@ fn predict_blocks(
 }
 
 /// Below this much plain text, prediction stays on one thread.
+#[cfg(not(test))]
 const PARALLEL_MIN_PLAIN_TEXT: usize = 1 << 20;
+#[cfg(test)]
+const PARALLEL_MIN_PLAIN_TEXT: usize = 0;
 
 /// Segments per thread, so that segments that predict slower than others still balance.
 const SEGMENTS_PER_THREAD: usize = 4;
 
 /// How far before a segment its hash chain is filled. Lookups never reach further back than
 /// the window, so beyond this the chain only has entries every search stops at anyway.
-const WARM_UP_BYTES: u32 = (1 << 15) + 2 * MAX_MATCH + 16;
+pub(crate) const WARM_UP_BYTES: u32 = (1 << 15) + 2 * MAX_MATCH + 16;
 
 const CORRECTIONS: [CodecCorrection; CodecCorrection::MAX as usize] = [
     CodecCorrection::TokenCount,

@@ -20,6 +20,7 @@ use crate::{
         preflate_parse_config::MatchingType,
     },
     hash_chain_holder::{HashChainHolder, MatchResult, new_hash_chain_holder},
+    oracle::{self, Oracle},
     preflate_error::{AddContext, ExitCode, PreflateError, Result, err_exit_code},
     preflate_input::PreflateInput,
     statistical_codec::{CodecCorrection, PredictionDecoder, PredictionEncoder},
@@ -33,6 +34,7 @@ pub struct TokenPredictor {
     params: TokenPredictorParameters,
     pending_reference: Option<DeflateTokenReference>,
     max_token_count: u32,
+    oracle: Option<Oracle>,
 }
 
 impl std::fmt::Debug for TokenPredictor {
@@ -54,6 +56,7 @@ impl TokenPredictor {
             params: *params,
             pending_reference: None,
             max_token_count: params.max_token_count.into(),
+            oracle: None,
         }
     }
 
@@ -67,6 +70,30 @@ impl TokenPredictor {
     /// in the case where we are processing a continuation, we need to
     /// add the missing hashes of the entries that were at the end of the
     /// input so it can be found.
+    /// Predictions come from the oracle wherever it has one; see oracle.rs.
+    pub(crate) fn set_oracle(&mut self, oracle: Option<Oracle>) {
+        self.oracle = oracle;
+    }
+
+    /// Adds `len` positions to the hash chain without predicting them.
+    pub(crate) fn skip_hash(&mut self, len: u32, input: &mut PreflateInput) {
+        self.state.update_hash(len, input);
+        input.advance(len);
+    }
+
+    /// Predicts and commits tokens until `end` as if every prediction were right, recording
+    /// those made with no pending reference before or after (see oracle::pack).
+    pub(crate) fn speculate(&mut self, end: u32, input: &mut PreflateInput, out: &mut Vec<u64>) {
+        while input.pos() < end && input.remaining() > 0 {
+            let pending_before = self.pending_reference;
+            let token = self.predict_token(input);
+            if pending_before.is_none() && self.pending_reference.is_none() {
+                out.push(oracle::pack(input.pos(), &token));
+            }
+            self.commit_token(&token, input);
+        }
+    }
+
     /// see HashChain::start_at
     pub(crate) fn start_at(&mut self, pos: u32) {
         self.state.start_at(pos);
@@ -490,6 +517,13 @@ impl TokenPredictor {
 
     #[inline(always)]
     fn predict_token(&mut self, input: &PreflateInput) -> DeflateToken {
+        if self.pending_reference.is_none() {
+            if let Some(o) = &mut self.oracle {
+                if let Some(t) = o.lookup(input.pos()) {
+                    return oracle::token_from_oracle(t, input);
+                }
+            }
+        }
         if input.bytes_before() == 0
             || input.remaining() < MIN_MATCH
             || (self.params.add_policy == DictionaryAddPolicy::AddFirstExcept4kBoundary

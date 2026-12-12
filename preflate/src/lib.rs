@@ -28,6 +28,7 @@ mod estimator;
 mod hash_algorithm;
 mod hash_chain;
 mod hash_chain_holder;
+mod oracle;
 
 mod preflate_error;
 mod preflate_input;

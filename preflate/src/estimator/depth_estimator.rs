@@ -342,7 +342,10 @@ pub fn new_depth_estimator(hash_algorithm: HashAlgorithm) -> Box<dyn HashTableDe
 }
 
 /// Below this much plain text, starting threads costs more than it saves.
+#[cfg(not(test))]
 const PARALLEL_MIN_PLAIN_TEXT: usize = 1 << 20;
+#[cfg(test)]
+const PARALLEL_MIN_PLAIN_TEXT: usize = 0;
 
 /// Runs all the candidates against the compression stream to see which one
 /// does best. Candidates whose hash chain goes above the limit are removed.

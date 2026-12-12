@@ -15,9 +15,9 @@ use crate::{
     PreflateConfig, Result,
     cabac_codec::{PredictionDecoderCabac, PredictionEncoderCabac},
     deflate::{
-        deflate_constants::MAX_BLOCKS_PER_CHUNK,
+        deflate_constants::{MAX_BLOCKS_PER_CHUNK, MAX_MATCH},
         deflate_reader::DeflateParser,
-        deflate_token::{DeflateTokenBlock, DeflateTokenBlockType},
+        deflate_token::{DeflateToken, DeflateTokenBlock, DeflateTokenBlockType},
         deflate_writer::DeflateWriter,
     },
     estimator::preflate_parameter_estimator::{
@@ -275,15 +275,12 @@ impl PreflateStreamProcessor {
             }
 
             charge_prediction_effort(effort, &contents.blocks, params.max_chain)?;
-            let mut input = PreflateInput::new(&self.parser.plain_text());
 
-            let mut token_predictor = TokenPredictor::new(&params);
-
-            predict_blocks(
+            let token_predictor = predict_blocks_parallel(
                 &contents.blocks,
-                &mut token_predictor,
+                &params,
                 &mut cabac_encoder,
-                &mut input,
+                self.parser.plain_text(),
             )?;
 
             cabac_encoder.finish();
@@ -524,6 +521,278 @@ fn predict_blocks(
     }
     assert!(input.remaining() == 0);
     Ok(())
+}
+
+/// Below this much plain text, prediction stays on one thread.
+const PARALLEL_MIN_PLAIN_TEXT: usize = 1 << 20;
+
+/// Segments per thread, so that segments that predict slower than others still balance.
+const SEGMENTS_PER_THREAD: usize = 4;
+
+/// How far before a segment its hash chain is filled. Lookups never reach further back than
+/// the window, so beyond this the chain only has entries every search stops at anyway.
+const WARM_UP_BYTES: u32 = (1 << 15) + 2 * MAX_MATCH + 16;
+
+const CORRECTIONS: [CodecCorrection; CodecCorrection::MAX as usize] = [
+    CodecCorrection::TokenCount,
+    CodecCorrection::BlockTypeCorrection,
+    CodecCorrection::LenCorrection,
+    CodecCorrection::DistOnlyCorrection,
+    CodecCorrection::DistAfterLenCorrection,
+    CodecCorrection::TreeCodeBitLengthCorrection,
+    CodecCorrection::LDTypeCorrection,
+    CodecCorrection::RepeatCountCorrection,
+    CodecCorrection::LDBitLengthCorrection,
+    CodecCorrection::TreeCodeCountCorrection,
+    CodecCorrection::LiteralCountCorrection,
+    CodecCorrection::DistanceCountCorrection,
+    CodecCorrection::UncompressBlockLenCorrection,
+    CodecCorrection::Last,
+    CodecCorrection::EndOfChunk,
+    CodecCorrection::LiteralPredictionWrong,
+    CodecCorrection::ReferencePredictionWrong,
+];
+
+/// Records corrections, one byte each when the value is below 7, so that a segment
+/// predicted on another thread can be replayed into the real encoder in stream order.
+#[derive(Default)]
+struct RecordingEncoder {
+    buf: Vec<u8>,
+}
+
+impl PredictionEncoder for RecordingEncoder {
+    fn encode_correction(&mut self, action: CodecCorrection, value: u32) {
+        debug_assert!(CORRECTIONS[action as usize] == action);
+        let small = value.min(7);
+        self.buf.push(((action as u8) << 3) | small as u8);
+        if small == 7 {
+            let mut v = value - 7;
+            loop {
+                let b = (v & 0x7f) as u8;
+                v >>= 7;
+                if v == 0 {
+                    self.buf.push(b);
+                    break;
+                }
+                self.buf.push(b | 0x80);
+            }
+        }
+    }
+
+    fn encode_verify_state(&mut self, _message: &'static str, _checksum: u64) {}
+
+    fn finish(&mut self) {}
+}
+
+impl RecordingEncoder {
+    fn replay(&self, encoder: &mut impl PredictionEncoder) {
+        let mut i = 0;
+        while i < self.buf.len() {
+            let b = self.buf[i];
+            i += 1;
+            let mut value = u32::from(b & 7);
+            if value == 7 {
+                let mut shift = 0;
+                loop {
+                    let c = self.buf[i];
+                    i += 1;
+                    value += u32::from(c & 0x7f) << shift;
+                    shift += 7;
+                    if c & 0x80 == 0 {
+                        break;
+                    }
+                }
+            }
+            encoder.encode_correction(CORRECTIONS[usize::from(b >> 3)], value);
+        }
+    }
+}
+
+fn block_plain_len(block: &DeflateTokenBlock) -> u32 {
+    match &block.block_type {
+        DeflateTokenBlockType::Stored { uncompressed } => uncompressed.len() as u32,
+        DeflateTokenBlockType::Huffman { tokens, .. } => tokens
+            .iter()
+            .map(|t| match t {
+                DeflateToken::Literal(_) => 1,
+                DeflateToken::Reference(r) => r.len(),
+            })
+            .sum(),
+    }
+}
+
+/// Predicts blocks[first..end] with a predictor of its own, whose hash chain is first filled
+/// from the tokens that end within WARM_UP_BYTES before the segment.
+fn predict_segment(
+    blocks: &[DeflateTokenBlock],
+    block_start: &[u32],
+    first: usize,
+    end: usize,
+    params: &TokenPredictorParameters,
+    plain_text: &PlainText,
+) -> Result<(RecordingEncoder, TokenPredictor)> {
+    let mut predictor = TokenPredictor::new(params);
+    let mut input = PreflateInput::new(plain_text);
+    let base = input.pos();
+
+    if first > 0 {
+        let warm_from = block_start[first].saturating_sub(WARM_UP_BYTES);
+        let mut b = first;
+        while b > 0 && block_start[b] > warm_from {
+            b -= 1;
+        }
+        input.advance(block_start[b]);
+
+        let mut started = false;
+        let mut commit = |predictor: &mut TokenPredictor,
+                          token: &DeflateToken,
+                          len: u32,
+                          input: &mut PreflateInput| {
+            if input.pos() - base + len <= warm_from {
+                input.advance(len);
+            } else {
+                if !started {
+                    predictor.start_at(input.pos());
+                    started = true;
+                }
+                predictor.commit_token(token, input);
+            }
+        };
+
+        for block in &blocks[b..first] {
+            match &block.block_type {
+                DeflateTokenBlockType::Stored { uncompressed } => {
+                    for &c in uncompressed.iter() {
+                        commit(&mut predictor, &DeflateToken::Literal(c), 1, &mut input);
+                    }
+                }
+                DeflateTokenBlockType::Huffman { tokens, .. } => {
+                    for t in tokens.iter() {
+                        let len = match t {
+                            DeflateToken::Literal(_) => 1,
+                            DeflateToken::Reference(r) => r.len(),
+                        };
+                        commit(&mut predictor, t, len, &mut input);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut recorder = RecordingEncoder::default();
+    for i in first..end {
+        let last = i == blocks.len() - 1;
+        predictor.predict_block(&blocks[i], &mut recorder, &mut input, last)?;
+        // end of stream normally is the last block
+        recorder.encode_correction_bool(CodecCorrection::EndOfChunk, last, input.remaining() == 0);
+    }
+    if end == blocks.len() {
+        assert!(input.remaining() == 0);
+    }
+    Ok((recorder, predictor))
+}
+
+/// Same corrections as predict_blocks with a new predictor, but segments of the stream are
+/// predicted on separate threads. Returns the predictor as predict_blocks would leave it,
+/// for any following chunk.
+fn predict_blocks_parallel(
+    blocks: &[DeflateTokenBlock],
+    params: &TokenPredictorParameters,
+    encoder: &mut impl PredictionEncoder,
+    plain_text: &PlainText,
+) -> Result<TokenPredictor> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    if plain_text.len() < PARALLEL_MIN_PLAIN_TEXT {
+        let mut predictor = TokenPredictor::new(params);
+        let mut input = PreflateInput::new(plain_text);
+        predict_blocks(blocks, &mut predictor, encoder, &mut input)?;
+        return Ok(predictor);
+    }
+    let segment_len = plain_text.len() / (threads * SEGMENTS_PER_THREAD);
+    predict_blocks_segmented(blocks, params, encoder, plain_text, threads, segment_len)
+}
+
+/// predict_blocks_parallel with explicit threads and segment length, cut at the first
+/// block boundary at or past segment_len bytes of plain text.
+fn predict_blocks_segmented(
+    blocks: &[DeflateTokenBlock],
+    params: &TokenPredictorParameters,
+    encoder: &mut impl PredictionEncoder,
+    plain_text: &PlainText,
+    threads: usize,
+    segment_len: usize,
+) -> Result<TokenPredictor> {
+    if threads <= 1 || blocks.len() < 2 {
+        let mut predictor = TokenPredictor::new(params);
+        let mut input = PreflateInput::new(plain_text);
+        predict_blocks(blocks, &mut predictor, encoder, &mut input)?;
+        return Ok(predictor);
+    }
+
+    if blocks.len() > MAX_BLOCKS_PER_CHUNK {
+        return Err(PreflateError::new(
+            ExitCode::InvalidPredictionData,
+            "Block count exceeds per-chunk limit",
+        ));
+    }
+
+    let mut block_start = Vec::with_capacity(blocks.len() + 1);
+    let mut pos = 0u32;
+    block_start.push(0);
+    for b in blocks {
+        pos += block_plain_len(b);
+        block_start.push(pos);
+    }
+
+    let target = segment_len.max(1).min(u32::MAX as usize) as u32;
+    let mut segments = Vec::new();
+    let mut first = 0;
+    for i in 0..blocks.len() {
+        if block_start[i + 1] - block_start[first] >= target || i == blocks.len() - 1 {
+            segments.push((first, i + 1));
+            first = i + 1;
+        }
+    }
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<Result<(RecordingEncoder, Option<TokenPredictor>)>>>> =
+        segments
+            .iter()
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads.min(segments.len()))
+            .map(|_| {
+                s.spawn(|| {
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= segments.len() {
+                            break;
+                        }
+                        let (first, end) = segments[k];
+                        let r =
+                            predict_segment(blocks, &block_start, first, end, params, plain_text)
+                                .map(|(rec, p)| (rec, (end == blocks.len()).then_some(p)));
+                        *results[k].lock().unwrap() = Some(r);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Err(p) = h.join() {
+                std::panic::resume_unwind(p);
+            }
+        }
+    });
+
+    let mut last_predictor = None;
+    for r in results {
+        let (recorder, predictor) = r.into_inner().unwrap().unwrap()?;
+        recorder.replay(encoder);
+        last_predictor = predictor;
+    }
+    Ok(last_predictor.unwrap())
 }
 
 #[cfg(test)]
@@ -1585,5 +1854,66 @@ mod tests {
                 "accepted first-chunk corrections truncated to {length} bytes"
             );
         }
+    }
+}
+
+/// Segmenting must not change a single correction, however small the segments.
+#[test]
+fn verify_segmented_prediction_matches_sequential() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    use crate::statistical_codec::{CodecAction, VerifyPredictionEncoder};
+
+    let corrections_only = |e: &VerifyPredictionEncoder| -> Vec<CodecAction> {
+        e.actions()
+            .into_iter()
+            .filter(|a| matches!(a, CodecAction::Correction(..)))
+            .collect()
+    };
+
+    let mut files: Vec<_> =
+        std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".deflate"))
+            .collect();
+    files.sort();
+    assert!(files.len() > 30);
+
+    for f in files {
+        let data = crate::utils::read_file(&f);
+        let Ok((contents, plain_text)) = parse_deflate_whole(&data) else {
+            continue;
+        };
+        let Ok(params) = estimate_preflate_parameters(&contents, &plain_text) else {
+            continue;
+        };
+
+        let mut seq = VerifyPredictionEncoder::new();
+        let mut predictor = TokenPredictor::new(&params);
+        let mut input = PreflateInput::new(&plain_text);
+        let seq_ok = predict_blocks(&contents.blocks, &mut predictor, &mut seq, &mut input).is_ok();
+
+        for segment_len in [1, 20000, 100000] {
+            let mut par = VerifyPredictionEncoder::new();
+            let par_ok = predict_blocks_segmented(
+                &contents.blocks,
+                &params,
+                &mut par,
+                &plain_text,
+                4,
+                segment_len,
+            )
+            .is_ok();
+            assert_eq!(seq_ok, par_ok, "{f} segment_len {segment_len}");
+            assert!(
+                corrections_only(&seq) == corrections_only(&par),
+                "{f} segment_len {segment_len}: corrections differ"
+            );
+        }
+        println!(
+            "{f}: {} blocks, ok={seq_ok}, {} corrections",
+            contents.blocks.len(),
+            corrections_only(&seq).len()
+        );
     }
 }

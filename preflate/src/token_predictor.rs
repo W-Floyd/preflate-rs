@@ -67,6 +67,11 @@ impl TokenPredictor {
     /// in the case where we are processing a continuation, we need to
     /// add the missing hashes of the entries that were at the end of the
     /// input so it can be found.
+    /// see HashChain::start_at
+    pub(crate) fn start_at(&mut self, pos: u32) {
+        self.state.start_at(pos);
+    }
+
     pub fn add_missing_previous_hash(&mut self, input: &PreflateInput) {
         self.state.add_missing_previous_hash(input);
     }
@@ -600,7 +605,7 @@ impl TokenPredictor {
         )
     }
 
-    fn commit_token(&mut self, token: &DeflateToken, input: &mut PreflateInput) {
+    pub(crate) fn commit_token(&mut self, token: &DeflateToken, input: &mut PreflateInput) {
         match token {
             DeflateToken::Literal(_) => {
                 self.state.update_hash(1, input);

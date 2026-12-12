@@ -142,6 +142,11 @@ pub trait HashChain {
 
     fn update_hash(&mut self, input: &[u8], pos: u32, length: u32);
 
+    /// Makes an empty chain's first update land at absolute position `pos` instead of 0.
+    /// Lookups only follow the chain within the window, so a chain filled from at least a
+    /// window before a position finds the same matches there as one filled from 0.
+    fn start_at(&mut self, pos: u32);
+
     fn checksum(&self, checksum: &mut DebugHash);
 }
 
@@ -174,6 +179,10 @@ impl<H: HashImplementation> HashChainDefault<H> {
 }
 
 impl<H: HashImplementation> HashChain for HashChainDefault<H> {
+    fn start_at(&mut self, pos: u32) {
+        self.total_shift = pos as i32 - 8;
+    }
+
     #[inline]
     fn iterate<'a, const OFFSET: u32>(
         &'a self,
@@ -282,6 +291,10 @@ const LIBFLATE_HASH_3: LibdeflateHash3Secondary = LibdeflateHash3Secondary {};
 const LIBFLATE_HASH_4: LibdeflateHash4 = LibdeflateHash4 {};
 
 impl HashChain for HashChainLibflate4 {
+    fn start_at(&mut self, pos: u32) {
+        self.total_shift = pos as i32 - 8;
+    }
+
     fn iterate<'a, const OFFSET: u32>(
         &'a self,
         input: &PreflateInput,

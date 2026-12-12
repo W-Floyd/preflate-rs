@@ -94,7 +94,7 @@ fn roundtrip_hash_algorithm_to_int() {
     }
 }
 
-pub trait HashImplementation: Default + Copy + Clone {
+pub trait HashImplementation: Default + Copy + Clone + Send {
     const NUM_HASH_BYTES: usize;
 
     fn get_hash(&self, b: &[u8]) -> u16;

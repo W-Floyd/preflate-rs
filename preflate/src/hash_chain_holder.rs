@@ -86,7 +86,7 @@ pub fn new_hash_chain_holder(params: &TokenPredictorParameters) -> Box<dyn HashC
 
 /// trait that is not dependent on the HashImplementation so it can
 /// be used in a concrete boxed type by the TokenPredictor
-pub trait HashChainHolder {
+pub trait HashChainHolder: Send {
     /// updates the hash dictionary for a given length of matches.
     ///
     /// If this is a literal, then the update policy is to add all the bytes to the dictionary.
@@ -121,6 +121,9 @@ pub trait HashChainHolder {
     /// when we continue compression on a block, we won't have added the last
     /// n - 1 hashes to the dictionary. Add them here.
     fn add_missing_previous_hash(&mut self, input: &PreflateInput);
+
+    /// see HashChain::start_at
+    fn start_at(&mut self, pos: u32);
 
     /// debugging function to verify that the hash chain is correct
     #[allow(dead_code)]
@@ -169,6 +172,8 @@ impl HashChainHolder for () {
 
     fn add_missing_previous_hash(&mut self, _input: &PreflateInput) {}
 
+    fn start_at(&mut self, _pos: u32) {}
+
     fn verify_hash(&self, _dist: Option<DeflateTokenReference>) {}
 
     fn checksum(&self, _checksum: &mut DebugHash) {}
@@ -181,7 +186,11 @@ struct HashChainHolderImpl<H: HashChain> {
     window_bytes: u32,
 }
 
-impl<H: HashChain + 'static> HashChainHolder for HashChainHolderImpl<H> {
+impl<H: HashChain + Send + 'static> HashChainHolder for HashChainHolderImpl<H> {
+    fn start_at(&mut self, pos: u32) {
+        self.hash.start_at(pos);
+    }
+
     fn update_hash(&mut self, length: u32, input: &PreflateInput) {
         debug_assert!(length <= MAX_UPDATE_HASH_BATCH);
 

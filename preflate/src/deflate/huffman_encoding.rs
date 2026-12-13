@@ -93,6 +93,13 @@ pub(super) fn is_valid_huffman_code_lengths(code_lengths: &[u8]) -> bool {
         length_count[length as usize] += 1;
     }
 
+    // zlib and Go accept an empty code and a lone 1-bit code; encoders emit
+    // them for blocks with no or one distance code
+    let used: i32 = length_count[1..].iter().sum();
+    if used == 0 || (used == 1 && length_count[1] == 1) {
+        return true;
+    }
+
     // essential property of huffman codes is that all internal nodes
     // have exactly two children. This means that the number of internal
     // nodes doubles each time we go down one level in the tree.
@@ -108,6 +115,9 @@ pub(super) fn is_valid_huffman_code_lengths(code_lengths: &[u8]) -> bool {
     // there should be no more internal nodes left
     internal_nodes == 0
 }
+
+/// Leaf for symbol 0x7FFF, outside every deflate alphabet, so callers' range checks reject it
+const INVALID_LEAF: u16 = 0x8000;
 
 /// Calculates Huffman code array given an array of Huffman Code Lengths using the RFC 1951 algorithm
 /// Huffman tree will be returned in tree where:
@@ -132,6 +142,19 @@ fn calculate_huffman_code_tree(code_lengths: &[u8]) -> Result<HuffmanTree> {
         if c_bits > c_bits_largest {
             c_bits_largest = c_bits;
         }
+    }
+
+    if c_codes <= 1 {
+        // root alone; an unassigned branch decodes to a symbol no alphabet has
+        let mut tree = vec![INVALID_LEAF; 2];
+        if let Some(sym) = code_lengths.iter().position(|&l| l != 0) {
+            tree[0] = !(sym as u16);
+        }
+        let mut fast_decode = [(1u8, INVALID_LEAF); 256];
+        for (i, e) in fast_decode.iter_mut().enumerate() {
+            e.1 = tree[i & 1];
+        }
+        return Ok(HuffmanTree { tree, fast_decode });
     }
 
     // Number of internal nodes in the tree will be the ((number of leaf nodes) - 1)
@@ -823,5 +846,24 @@ mod tests {
         assert!(calc_huffman_codes(&[32]).is_err());
         assert!(calc_huffman_codes(&[1, 1, 1, 15]).is_err());
         assert_eq!(calc_huffman_codes(&[1]).unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn degenerate_trees_decode() {
+        // (lengths, symbol for bit 0, symbol for bit 1)
+        for (lengths, zero, one) in [(&[0u8, 0, 1][..], 2, 0x7FFF), (&[0, 0, 0], 0x7FFF, 0x7FFF)] {
+            assert!(is_valid_huffman_code_lengths(lengths));
+            let tree = calculate_huffman_code_tree(lengths).unwrap();
+            for (bit, want) in [(0, zero), (1, one)] {
+                let got =
+                    decode_symbol(&mut SingleCode { code: bit }, &mut std::io::empty(), &tree);
+                assert_eq!(got.unwrap(), want, "{lengths:?} bit {bit}");
+                let got =
+                    decode_symbol_slow(&mut SingleCode { code: bit }, &mut std::io::empty(), &tree);
+                assert_eq!(got.unwrap(), want, "{lengths:?} bit {bit} slow");
+            }
+        }
+        assert!(!is_valid_huffman_code_lengths(&[2]));
+        assert!(!is_valid_huffman_code_lengths(&[1, 2]));
     }
 }

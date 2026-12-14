@@ -314,70 +314,241 @@ fn decode_tokens(
     plain_text_limit: usize,
     effort: &mut Option<u64>,
 ) -> Result<()> {
-    let mut earliest_reference = i32::MAX;
-    let mut cur_pos = 0;
+    // Charged once at the end, since a charge per token costs as much as decoding it, but
+    // decoding stops at the token that overspends, as it did.
+    let mut spent = 0;
+    let r = decode_tokens_uncharged(
+        decoder,
+        tokens,
+        plain_text,
+        bit_reader,
+        reader,
+        plain_text_limit,
+        &mut spent,
+        effort.unwrap_or(u64::MAX),
+    );
+    charge_effort(effort, spent)?;
+    r
+}
+
+fn decode_tokens_uncharged(
+    decoder: &HuffmanReader,
+    tokens: &mut Vec<DeflateToken>,
+    plain_text: &mut PlainText,
+    bit_reader: &mut BitReader,
+    reader: &mut Cursor<&[u8]>,
+    plain_text_limit: usize,
+    spent: &mut u64,
+    budget: u64,
+) -> Result<()> {
+    if plain_text.len() > plain_text_limit {
+        return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+    }
+    // Plain text up to this length passes both the limit and check_growth.
+    let room = plain_text_limit.min(plain_text.len() + plain_text.growth_room());
+
+    let data: &[u8] = reader.get_ref();
+    let lit = decoder.literal_tree();
+    let dist_tree = decoder.distance_tree();
 
     loop {
-        bit_reader.read_ahead(reader);
+        let mut next = reader.position() as usize + bit_reader.read_ahead as usize;
+        let mut bits = bit_reader.bits;
+        let mut nbits = bit_reader.bits_left;
 
-        if plain_text.len() > plain_text_limit {
-            return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
-        }
-
-        let lit_len: u32 = decoder.fetch_next_literal_code(bit_reader, reader)?.into();
-        if lit_len < 256 {
-            if plain_text.len() >= plain_text_limit {
-                return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+        // Whole tokens straight from the slice while 8 bytes remain to refill from: a refill
+        // leaves at least 56 bits, and a reference takes at most 48.
+        let r = loop {
+            if nbits < 48 {
+                let Some(w) = data.get(next..next + 8) else {
+                    break None;
+                };
+                bits |= u64::from_le_bytes(w.try_into().unwrap()) << nbits;
+                let n = (63 - nbits) >> 3;
+                next += n as usize;
+                nbits += n * 8;
+                bits &= (1 << nbits) - 1;
             }
-            charge_effort(effort, 1)?;
-            plain_text.check_growth(1)?;
-            plain_text.push(lit_len as u8);
-            tokens.push(DeflateToken::Literal(lit_len as u8));
-            cur_pos += 1;
-        } else if lit_len == 256 {
-            return Ok(());
-        } else {
-            let lcode: u32 = lit_len - deflate_constants::NONLEN_CODE_COUNT as u32;
+
+            let (sym, l) = lit.decode_bits(bits);
+            bits >>= l;
+            nbits -= l;
+            let sym = u32::from(sym);
+            if sym < 256 {
+                if plain_text.len() >= room {
+                    break Some(admit(plain_text, plain_text_limit, 1, spent, budget));
+                }
+                *spent += 1;
+                if *spent > budget {
+                    break Some(overspent());
+                }
+                plain_text.push(sym as u8);
+                tokens.push(DeflateToken::Literal(sym as u8));
+                continue;
+            }
+            if sym == 256 {
+                break Some(Ok(()));
+            }
+            let lcode = sym - deflate_constants::NONLEN_CODE_COUNT as u32;
             if lcode >= deflate_constants::LEN_CODE_COUNT as u32 {
-                return err_exit_code(ExitCode::InvalidDeflate, "Invalid length code");
+                break Some(err_exit_code(
+                    ExitCode::InvalidDeflate,
+                    "Invalid length code",
+                ));
             }
-            let len: u32 = deflate_constants::MIN_MATCH
+            let extra = u32::from(deflate_constants::LENGTH_EXTRA_TABLE[lcode as usize]);
+            let len = deflate_constants::MIN_MATCH
                 + u32::from(deflate_constants::LENGTH_BASE_TABLE[lcode as usize])
-                + bit_reader.get(
-                    deflate_constants::LENGTH_EXTRA_TABLE[lcode as usize].into(),
-                    reader,
-                )?;
-
-            // length of 258 can be encoded two ways: 284 with 5 one bits (non-standard) or as 285 with 0 extra bits (standard)
+                + (bits & ((1 << extra) - 1)) as u32;
+            bits >>= extra;
+            nbits -= extra;
             if len == 258 && lcode != deflate_constants::LEN_CODE_COUNT as u32 - 1 {
-                return err_exit_code(ExitCode::InvalidDeflate, "Non-standard 258 length code");
+                break Some(err_exit_code(
+                    ExitCode::InvalidDeflate,
+                    "Non-standard 258 length code",
+                ));
             }
 
-            let dcode = u32::from(decoder.fetch_next_distance_char(bit_reader, reader)?);
+            let (dcode, l) = dist_tree.decode_bits(bits);
+            bits >>= l;
+            nbits -= l;
+            let dcode = u32::from(dcode);
             if dcode >= deflate_constants::DIST_CODE_COUNT as u32 {
-                return err_exit_code(ExitCode::InvalidDeflate, "Invalid distance code");
+                break Some(err_exit_code(
+                    ExitCode::InvalidDeflate,
+                    "Invalid distance code",
+                ));
             }
-
+            let extra = u32::from(deflate_constants::DIST_EXTRA_TABLE[dcode as usize]);
             let dist = 1
                 + u32::from(deflate_constants::DIST_BASE_TABLE[dcode as usize])
-                + bit_reader.get(
-                    deflate_constants::DIST_EXTRA_TABLE[dcode as usize].into(),
-                    reader,
-                )?;
+                + (bits & ((1 << extra) - 1)) as u32;
+            bits >>= extra;
+            nbits -= extra;
 
-            if len as usize > plain_text_limit.saturating_sub(plain_text.len()) {
-                return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+            if len as usize > room - plain_text.len() {
+                break Some(admit(plain_text, plain_text_limit, len, spent, budget));
             }
-            charge_effort(effort, u64::from(len) + 1)?;
-            plain_text.check_growth(len as usize)?;
-            plain_text.append_reference(dist, len)?;
+            *spent += u64::from(len) + 1;
+            if *spent > budget {
+                break Some(overspent());
+            }
+            if let Err(e) = plain_text.append_reference(dist, len) {
+                break Some(Err(e));
+            }
             tokens.push(DeflateToken::Reference(DeflateTokenReference::new(
                 len, dist,
             )));
+        };
 
-            earliest_reference = std::cmp::min(earliest_reference, cur_pos - (dist as i32));
-            cur_pos += len as i32;
+        bit_reader.bits = bits;
+        bit_reader.bits_left = nbits;
+        bit_reader.read_ahead = (next - reader.position() as usize) as u32;
+        if let Some(r) = r {
+            return r;
         }
+
+        // near the end of the data, one token at a time through the reader
+        if decode_token_slow(
+            decoder,
+            tokens,
+            plain_text,
+            bit_reader,
+            reader,
+            plain_text_limit,
+            spent,
+            budget,
+        )? {
+            return Ok(());
+        }
+    }
+}
+
+/// decode_tokens' charge then fails with the budget's own error
+fn overspent() -> Result<()> {
+    err_exit_code(
+        ExitCode::CompressionEffortLimit,
+        "Compression effort limit exceeded",
+    )
+}
+
+/// Charges a token of len bytes (a literal 1, a reference len + 1) and checks it may be
+/// appended, in the order tokens always were: the plain text limit, the budget, then
+/// check_growth.
+fn admit(
+    plain_text: &PlainText,
+    plain_text_limit: usize,
+    len: u32,
+    spent: &mut u64,
+    budget: u64,
+) -> Result<()> {
+    if len as usize > plain_text_limit.saturating_sub(plain_text.len()) {
+        return err_exit_code(ExitCode::PlainTextLimit, "Plain text limit exceeded");
+    }
+    *spent += u64::from(len) + u64::from(len > 1);
+    if *spent > budget {
+        return overspent();
+    }
+    plain_text.check_growth(len as usize)
+}
+
+/// Decodes one token through the reader, which may run short; true at the end of the block.
+#[cold]
+fn decode_token_slow(
+    decoder: &HuffmanReader,
+    tokens: &mut Vec<DeflateToken>,
+    plain_text: &mut PlainText,
+    bit_reader: &mut BitReader,
+    reader: &mut Cursor<&[u8]>,
+    plain_text_limit: usize,
+    spent: &mut u64,
+    budget: u64,
+) -> Result<bool> {
+    bit_reader.read_ahead(reader);
+
+    let lit_len: u32 = decoder.fetch_next_literal_code(bit_reader, reader)?.into();
+    if lit_len < 256 {
+        admit(plain_text, plain_text_limit, 1, spent, budget)?;
+        plain_text.push(lit_len as u8);
+        tokens.push(DeflateToken::Literal(lit_len as u8));
+        Ok(false)
+    } else if lit_len == 256 {
+        Ok(true)
+    } else {
+        let lcode: u32 = lit_len - deflate_constants::NONLEN_CODE_COUNT as u32;
+        if lcode >= deflate_constants::LEN_CODE_COUNT as u32 {
+            return err_exit_code(ExitCode::InvalidDeflate, "Invalid length code");
+        }
+        let len: u32 = deflate_constants::MIN_MATCH
+            + u32::from(deflate_constants::LENGTH_BASE_TABLE[lcode as usize])
+            + bit_reader.get(
+                deflate_constants::LENGTH_EXTRA_TABLE[lcode as usize].into(),
+                reader,
+            )?;
+
+        // length of 258 can be encoded two ways: 284 with 5 one bits (non-standard) or as 285 with 0 extra bits (standard)
+        if len == 258 && lcode != deflate_constants::LEN_CODE_COUNT as u32 - 1 {
+            return err_exit_code(ExitCode::InvalidDeflate, "Non-standard 258 length code");
+        }
+
+        let dcode = u32::from(decoder.fetch_next_distance_char(bit_reader, reader)?);
+        if dcode >= deflate_constants::DIST_CODE_COUNT as u32 {
+            return err_exit_code(ExitCode::InvalidDeflate, "Invalid distance code");
+        }
+
+        let dist = 1
+            + u32::from(deflate_constants::DIST_BASE_TABLE[dcode as usize])
+            + bit_reader.get(
+                deflate_constants::DIST_EXTRA_TABLE[dcode as usize].into(),
+                reader,
+            )?;
+
+        admit(plain_text, plain_text_limit, len, spent, budget)?;
+        plain_text.append_reference(dist, len)?;
+        tokens.push(DeflateToken::Reference(DeflateTokenReference::new(
+            len, dist,
+        )));
+        Ok(false)
     }
 }
 

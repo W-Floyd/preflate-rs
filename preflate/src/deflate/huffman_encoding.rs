@@ -150,11 +150,8 @@ fn calculate_huffman_code_tree(code_lengths: &[u8]) -> Result<HuffmanTree> {
         if let Some(sym) = code_lengths.iter().position(|&l| l != 0) {
             tree[0] = !(sym as u16);
         }
-        let mut fast_decode = [(1u8, INVALID_LEAF); 256];
-        for (i, e) in fast_decode.iter_mut().enumerate() {
-            e.1 = tree[i & 1];
-        }
-        return Ok(HuffmanTree { tree, fast_decode });
+        let table = build_decode_table(code_lengths, &tree);
+        return Ok(HuffmanTree { tree, table });
     }
 
     // Number of internal nodes in the tree will be the ((number of leaf nodes) - 1)
@@ -183,30 +180,86 @@ fn calculate_huffman_code_tree(code_lengths: &[u8]) -> Result<HuffmanTree> {
         i_huff_nodes_previous_level = i_huff_nodes_start;
     }
 
-    // build a fast decoder that lets us decode the entire symbol given a byte of input
-    let mut fast_decode = [(0u8, 0u16); 256];
-    for i in 0..256 {
-        let mut i_node_cur = tree.len() - 2; // Start at the root of the Huffman tree
+    let table = build_decode_table(code_lengths, &tree);
+    Ok(HuffmanTree { tree, table })
+}
 
-        let mut v = i;
-        let mut num_bits = 1;
-        loop {
-            // Use next bit of input to decide next node
-            let next = tree[(v & 1) + i_node_cur];
+/// Bits of input the decode table resolves at once; longer codes walk the tree.
+pub(super) const TABLE_BITS: u32 = 11;
 
-            // High bit indicates a leaf node, return alphabet char for this leaf
-            if (next & 0x8000) != 0 || num_bits == 8 {
-                fast_decode[i] = (num_bits, next);
-                break;
-            }
+/// Entries are symbol | code length << 16, or 0 where the code is longer than TABLE_BITS or
+/// unassigned (incomplete codes), which the tree resolves.
+fn build_decode_table(code_lengths: &[u8], tree: &[u16]) -> Box<[u32; 1 << TABLE_BITS]> {
+    let mut table: Box<[u32; 1 << TABLE_BITS]> = vec![0; 1 << TABLE_BITS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
 
-            i_node_cur = next as usize;
-            v >>= 1;
-            num_bits += 1;
+    // canonical codes, as calc_huffman_codes assigns them
+    let mut bl_count = [0u32; 16];
+    for &l in code_lengths {
+        bl_count[usize::from(l)] += 1;
+    }
+    bl_count[0] = 0;
+    let mut next_code = [0u32; 16];
+    let mut code = 0;
+    for bits in 1..16 {
+        code = (code + bl_count[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    for (sym, &l) in code_lengths.iter().enumerate() {
+        if l == 0 {
+            continue;
+        }
+        let code = next_code[usize::from(l)];
+        next_code[usize::from(l)] += 1;
+        if u32::from(l) > TABLE_BITS {
+            continue;
+        }
+        let rev = (code.reverse_bits() >> (32 - u32::from(l))) as usize;
+        for e in table[rev..].iter_mut().step_by(1 << l) {
+            *e = sym as u32 | u32::from(l) << 16;
         }
     }
 
-    Ok(HuffmanTree { tree, fast_decode })
+    if cfg!(debug_assertions) {
+        for (i, &e) in table.iter().enumerate() {
+            if e != 0 {
+                assert_eq!(walk_tree(tree, i as u64), (e as u16, e >> 16));
+            }
+        }
+    }
+    table
+}
+
+/// Decodes the symbol at the start of bits by walking the tree from its root; bits must hold
+/// the whole code.
+fn walk_tree(tree: &[u16], mut bits: u64) -> (u16, u32) {
+    let mut node = tree.len() - 2;
+    let mut len = 0;
+    loop {
+        let next = tree[node + (bits & 1) as usize];
+        bits >>= 1;
+        len += 1;
+        if (next & 0x8000) != 0 {
+            return (!next, len);
+        }
+        node = usize::from(next);
+    }
+}
+
+impl HuffmanTree {
+    /// The symbol at the start of bits and its code length; bits must hold at least 15 bits
+    /// of input, or the whole code.
+    #[inline(always)]
+    pub(super) fn decode_bits(&self, bits: u64) -> (u16, u32) {
+        let e = self.table[(bits as usize) & ((1 << TABLE_BITS) - 1)];
+        if e != 0 {
+            (e as u16, e >> 16)
+        } else {
+            walk_tree(&self.tree, bits)
+        }
+    }
 }
 
 /// Reads the next Huffman encoded char from bitReader using the Huffman tree encoded in huffman_tree
@@ -219,23 +272,16 @@ fn decode_symbol(
     reader: &mut impl BufRead,
     huffman_tree: &HuffmanTree,
 ) -> Result<u16> {
-    // we need at least 8 bits to fast decode the symbol, which is almost always available
-    if bit_reader.bits_left() < 8 {
+    if bit_reader.bits_left() < TABLE_BITS {
         return decode_symbol_slow(bit_reader, reader, huffman_tree);
     }
 
-    let (num_bits, mut node) = huffman_tree.fast_decode[bit_reader.peek_byte() as usize];
-    bit_reader.consume(u32::from(num_bits));
-
-    loop {
-        // High bit indicates a leaf node, return alphabet char for this leaf
-        if (node & 0x8000) != 0 {
-            return Ok(!node);
-        }
-
-        // Use next bit of input to decide next node
-        node = huffman_tree.tree[bit_reader.get(1, reader)? as usize + node as usize];
+    let e = huffman_tree.table[bit_reader.peek_bits() as usize & ((1 << TABLE_BITS) - 1)];
+    if e != 0 {
+        bit_reader.consume(e >> 16);
+        return Ok(e as u16);
     }
+    decode_symbol_slow(bit_reader, reader, huffman_tree)
 }
 
 #[cold]
@@ -273,12 +319,12 @@ impl ReadBits for SingleCode {
         Ok(result)
     }
 
-    fn peek_byte(&self) -> u8 {
-        (self.code & 0xff) as u8
+    fn peek_bits(&self) -> u64 {
+        u64::from(self.code)
     }
 
     fn bits_left(&self) -> u32 {
-        8
+        16
     }
 
     fn consume(&mut self, cbits: u32) {
@@ -551,14 +597,11 @@ impl HuffmanOriginalEncoding {
 }
 
 /// Huffman tree used to decode the huffman codes
-struct HuffmanTree {
+pub(super) struct HuffmanTree {
     pub tree: Vec<u16>,
 
-    /// Fast decode table to get the symbol directly from the
-    /// byte if we have enough bits available. This code
-    /// the u8 as the number of bits required and the u16
-    /// as the symbol to return.
-    pub fast_decode: [(u8, u16); 256],
+    /// see build_decode_table
+    table: Box<[u32; 1 << TABLE_BITS]>,
 }
 
 pub(super) struct HuffmanReader {
@@ -622,6 +665,14 @@ impl HuffmanReader {
         reader: &mut impl BufRead,
     ) -> Result<u16> {
         decode_symbol(bit_reader, reader, &self.lit_huff_code_tree)
+    }
+
+    pub fn literal_tree(&self) -> &HuffmanTree {
+        &self.lit_huff_code_tree
+    }
+
+    pub fn distance_tree(&self) -> &HuffmanTree {
+        &self.dist_huff_code_tree
     }
 
     pub fn fetch_next_distance_char(

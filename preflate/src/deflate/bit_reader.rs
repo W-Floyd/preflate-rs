@@ -10,7 +10,8 @@ use byteorder::ReadBytesExt;
 
 pub trait ReadBits {
     fn get(&mut self, cbit: u32, reader: &mut impl BufRead) -> Result<u32>;
-    fn peek_byte(&self) -> u8;
+    /// The buffered bits, next first; only the low bits_left() are input.
+    fn peek_bits(&self) -> u64;
     fn bits_left(&self) -> u32;
     fn consume(&mut self, cbit: u32);
 }
@@ -18,9 +19,11 @@ pub trait ReadBits {
 /// BitReader reads a variable number of bits from a byte stream.
 #[derive(Debug, Clone)]
 pub struct BitReader {
-    bits: u64,
-    bits_left: u32,
-    read_ahead: u32,
+    /// bits above bits_left are zero
+    pub(super) bits: u64,
+    pub(super) bits_left: u32,
+    /// bytes loaded into bits but not yet consumed from the reader
+    pub(super) read_ahead: u32,
 }
 
 impl BitReader {
@@ -125,11 +128,8 @@ impl ReadBits for BitReader {
         self.bits_left -= cbit;
     }
 
-    /// Peek at the next 8 bits in the input buffer. Must be 8 bits in the buffer.
-    fn peek_byte(&self) -> u8 {
-        debug_assert!(self.bits_left >= 8);
-
-        self.bits as u8
+    fn peek_bits(&self) -> u64 {
+        self.bits
     }
 
     /// Read cbit bits from the input stream return

@@ -87,6 +87,11 @@ impl PlainText {
         Ok(())
     }
 
+    /// How much check_growth allows.
+    pub fn growth_room(&self) -> usize {
+        (i32::MAX as usize).saturating_sub(self.data.len())
+    }
+
     /// the total length of the data from the beginning
     pub fn total_length(&self) -> u64 {
         self.pos_offset + self.len() as u64

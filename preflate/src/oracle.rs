@@ -17,7 +17,9 @@
 //! the rest itself, so the output does not depend on the speculation at all.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::Scope;
 
@@ -58,25 +60,77 @@ pub(crate) fn pack(pos: u32, token: &DeflateToken) -> u64 {
 
 struct Slots {
     done: Vec<Option<Vec<u64>>>,
+    /// next segment to speculate; the decoder skips it past segments it predicts itself
+    next: usize,
     /// segment the decoder is in; workers stay at most `ahead` segments past it
     consumed: usize,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     base: u64,
+    total: u32,
     segments: usize,
     ahead: usize,
-    next: AtomicUsize,
     stop: AtomicBool,
     slots: Mutex<Slots>,
     cond: Condvar,
+    /// called when the decoder moves to a segment, so that helpers can claim more
+    on_consume: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Shared {
-    fn stop(&self) {
+    pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         let _g = self.slots.lock().unwrap();
         self.cond.notify_all();
+    }
+
+    /// The next segment to speculate, waiting until the decoder is close enough if `wait`.
+    fn claim(&self, wait: bool) -> Option<usize> {
+        let mut slots = self.slots.lock().unwrap();
+        loop {
+            if self.stop.load(Ordering::SeqCst) || slots.next >= self.segments {
+                return None;
+            }
+            if slots.next < slots.consumed + self.ahead {
+                slots.next += 1;
+                return Some(slots.next - 1);
+            }
+            if !wait {
+                return None;
+            }
+            slots = self.cond.wait(slots).unwrap();
+        }
+    }
+
+    fn work(&self, params: &TokenPredictorParameters, plain_text: &PlainText, k: usize) {
+        // a segment that failed to speculate is just predicted by the decoder itself
+        let entries = catch_unwind(AssertUnwindSafe(|| {
+            speculate_segment(params, plain_text, k as u32, self.total)
+        }))
+        .unwrap_or_default();
+        let mut slots = self.slots.lock().unwrap();
+        slots.done[k] = Some(entries);
+        self.cond.notify_all();
+    }
+
+    /// Speculates one segment on the caller's thread, if one may be speculated now.
+    pub(crate) fn help(&self, params: &TokenPredictorParameters, plain_text: &PlainText) -> bool {
+        match self.claim(false) {
+            Some(k) => {
+                self.work(params, plain_text, k);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether help would find a segment to speculate.
+    pub(crate) fn has_work(&self) -> bool {
+        let slots = self.slots.lock().unwrap();
+        !self.stop.load(Ordering::SeqCst)
+            && slots.next < self.segments
+            && slots.next < slots.consumed + self.ahead
     }
 }
 
@@ -131,15 +185,25 @@ impl Oracle {
         if seg >= self.shared.segments {
             return;
         }
-        let mut slots = self.shared.slots.lock().unwrap();
-        slots.consumed = seg;
-        self.shared.cond.notify_all();
-        loop {
-            if let Some(v) = slots.done[seg].take() {
-                self.entries = v;
-                return;
+        {
+            let mut slots = self.shared.slots.lock().unwrap();
+            slots.consumed = seg;
+            self.shared.cond.notify_all();
+            if slots.next <= seg {
+                // no one has started it: predicting it here is sooner than waiting
+                slots.next = seg + 1;
+            } else {
+                loop {
+                    if let Some(v) = slots.done[seg].take() {
+                        self.entries = v;
+                        break;
+                    }
+                    slots = self.shared.cond.wait(slots).unwrap();
+                }
             }
-            slots = self.shared.cond.wait(slots).unwrap();
+        }
+        if let Some(f) = &self.shared.on_consume {
+            f();
         }
     }
 }
@@ -152,76 +216,73 @@ pub(crate) fn token_from_oracle(t: u32, input: &PreflateInput) -> DeflateToken {
     }
 }
 
-/// Starts speculating on threads in `scope`, or returns None where speculation would be
-/// wrong (the hash chain depends on token boundaries) or not worth it. Keep the StopOnDrop
-/// alive until decoding is done.
-pub(crate) fn start<'scope, 'env>(
-    scope: &'scope Scope<'scope, 'env>,
-    params: &'env TokenPredictorParameters,
-    plain_text: &'env PlainText,
-) -> Option<(Oracle, StopOnDrop)> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    if threads <= 1
-        || plain_text.len() < MIN_PLAIN_TEXT
+/// Whether the hash chain at a position is a function of the plain text alone, not of how
+/// the text before it was split into tokens.
+pub(crate) fn position_determined(params: &TokenPredictorParameters) -> bool {
+    params.add_policy == DictionaryAddPolicy::AddAll || params.hash_algorithm == HashAlgorithm::None
+}
+
+/// An oracle for `plain_text` whose segments are speculated by whoever calls Shared::help,
+/// at most `ahead` segments past the decoder, or None where speculation would be wrong (the
+/// hash chain depends on token boundaries) or not worth it. Stop the Shared when decoding
+/// is done.
+pub(crate) fn new(
+    params: &TokenPredictorParameters,
+    plain_text: &PlainText,
+    ahead: usize,
+    on_consume: Option<Box<dyn Fn() + Send + Sync>>,
+) -> Option<(Oracle, Arc<Shared>)> {
+    if plain_text.len() < MIN_PLAIN_TEXT
         || params.add_policy != DictionaryAddPolicy::AddAll
         || params.hash_algorithm == HashAlgorithm::None
     {
         return None;
     }
-    let workers = threads - 1;
-
-    let base = PreflateInput::new(plain_text).pos();
     let total = plain_text.len() as u32;
     let segments = total.div_ceil(SEGMENT_LEN) as usize;
     let shared = Arc::new(Shared {
-        base,
+        base: PreflateInput::new(plain_text).pos(),
+        total,
         segments,
-        ahead: 2 * workers,
-        next: AtomicUsize::new(0),
+        ahead,
         stop: AtomicBool::new(false),
         slots: Mutex::new(Slots {
             done: (0..segments).map(|_| None).collect(),
+            next: 0,
             consumed: 0,
         }),
         cond: Condvar::new(),
+        on_consume,
     });
-
-    for _ in 0..workers.min(segments) {
-        let shared = shared.clone();
-        scope.spawn(move || {
-            loop {
-                let k = shared.next.fetch_add(1, Ordering::Relaxed);
-                if k >= shared.segments {
-                    return;
-                }
-                {
-                    let mut slots = shared.slots.lock().unwrap();
-                    while !shared.stop.load(Ordering::SeqCst) && k >= slots.consumed + shared.ahead
-                    {
-                        slots = shared.cond.wait(slots).unwrap();
-                    }
-                }
-                if shared.stop.load(Ordering::SeqCst) {
-                    return;
-                }
-                // a segment that failed to speculate is just predicted by the decoder itself
-                let entries = catch_unwind(AssertUnwindSafe(|| {
-                    speculate_segment(params, plain_text, k as u32, total)
-                }))
-                .unwrap_or_default();
-                let mut slots = shared.slots.lock().unwrap();
-                slots.done[k] = Some(entries);
-                shared.cond.notify_all();
-            }
-        });
-    }
-
     let oracle = Oracle {
         shared: shared.clone(),
         seg: None,
         entries: Vec::new(),
         idx: 0,
     };
+    Some((oracle, shared))
+}
+
+/// Starts speculating on `workers` threads in `scope`, or returns None as `new` does. Keep
+/// the StopOnDrop alive until decoding is done.
+pub(crate) fn start<'scope, 'env>(
+    scope: &'scope Scope<'scope, 'env>,
+    params: &'env TokenPredictorParameters,
+    plain_text: &'env PlainText,
+    workers: usize,
+) -> Option<(Oracle, StopOnDrop)> {
+    if workers == 0 {
+        return None;
+    }
+    let (oracle, shared) = new(params, plain_text, 2 * workers, None)?;
+    for _ in 0..workers.min(shared.segments) {
+        let shared = shared.clone();
+        scope.spawn(move || {
+            while let Some(k) = shared.claim(true) {
+                shared.work(params, plain_text, k);
+            }
+        });
+    }
     Some((oracle, StopOnDrop(shared)))
 }
 

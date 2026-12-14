@@ -47,7 +47,7 @@ pub(crate) const RECONSTRUCTION_DATA_VERSION_ESCAPES: u8 = 0x82;
 
 /// the data required to reconstruct the deflate stream exactly the way that it was
 #[derive(Encode, Decode)]
-struct ReconstructionData {
+pub(crate) struct ReconstructionData {
     pub parameters: TokenPredictorParameters,
     pub corrections: Vec<u8>,
 }
@@ -64,7 +64,7 @@ impl ReconstructionData {
         data
     }
 
-    pub fn read(data: &[u8]) -> Result<Self> {
+    pub(crate) fn read(data: &[u8]) -> Result<Self> {
         let result: Self = match data.split_first() {
             Some((&version, payload))
                 if version == RECONSTRUCTION_DATA_VERSION
@@ -924,7 +924,7 @@ impl RecreateStreamProcessor {
                 &mut self.writer,
                 &mut input,
                 &self.plain_text,
-                self.config.parallel,
+                oracle_workers(self.config.parallel),
             )
             .context()?;
 
@@ -959,7 +959,7 @@ impl RecreateStreamProcessor {
                 &mut self.writer,
                 &mut input,
                 &self.plain_text,
-                self.config.parallel,
+                oracle_workers(self.config.parallel),
             )
             .context()?;
 
@@ -1348,6 +1348,15 @@ fn decode_mispredictions(
     Ok((deflate_writer.detach_output(), output_blocks))
 }
 
+/// Speculation workers for one chunk recreated alone.
+fn oracle_workers(parallel: bool) -> usize {
+    if parallel {
+        std::thread::available_parallelism().map_or(1, |n| n.get()) - 1
+    } else {
+        0
+    }
+}
+
 /// recreate_blocks, with predictions speculated on worker threads where that is sound
 /// (see oracle.rs).
 fn recreate_blocks_parallel<D: PredictionDecoder>(
@@ -1356,14 +1365,11 @@ fn recreate_blocks_parallel<D: PredictionDecoder>(
     deflate_writer: &mut DeflateWriter,
     input: &mut PreflateInput,
     plain_text: &PlainText,
-    parallel: bool,
+    oracle_workers: usize,
 ) -> Result<Vec<DeflateTokenBlock>> {
     let params = *predictor.params();
     std::thread::scope(|s| {
-        let (oracle, _stop) = parallel
-            .then(|| crate::oracle::start(s, &params, plain_text))
-            .flatten()
-            .unzip();
+        let (oracle, _stop) = crate::oracle::start(s, &params, plain_text, oracle_workers).unzip();
         predictor.set_oracle(oracle);
         let blocks = recreate_blocks(predictor, decoder, deflate_writer, input);
         predictor.set_oracle(None);
@@ -1371,7 +1377,7 @@ fn recreate_blocks_parallel<D: PredictionDecoder>(
     })
 }
 
-fn recreate_blocks<D: PredictionDecoder>(
+pub(crate) fn recreate_blocks<D: PredictionDecoder>(
     token_predictor: &mut TokenPredictor,
     decoder: &mut D,
     deflate_writer: &mut DeflateWriter,

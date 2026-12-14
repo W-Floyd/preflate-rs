@@ -149,6 +149,50 @@ impl DeflateWriter {
         self.bitwriter.flush_whole_bytes(&mut self.output);
     }
 
+    /// Bits written after the last whole byte, and how many: after `flush`, fewer than 8.
+    pub fn pending_bits(&self) -> (u64, u32) {
+        (self.bitwriter.bit_buffer, self.bitwriter.bits_in)
+    }
+
+    /// Writes `bytes` followed by the low `bits_len` bits of `bits` as if each had gone
+    /// through `write`, so output another writer made from a byte boundary can follow this
+    /// one's bits.
+    pub fn append_bits(&mut self, bytes: &[u8], bits: u64, bits_len: u32) {
+        self.flush();
+        let shift = self.bitwriter.bits_in;
+        if shift == 0 {
+            self.output.extend_from_slice(bytes);
+        } else {
+            let mut carry = self.bitwriter.bit_buffer;
+            self.output.reserve(bytes.len());
+            let (words, rest) = bytes.as_chunks::<8>();
+            for &w in words {
+                let w = u64::from_le_bytes(w);
+                self.output
+                    .extend_from_slice(&(carry | (w << shift)).to_le_bytes());
+                carry = w >> (64 - shift);
+            }
+            self.bitwriter.bit_buffer = carry;
+            for &b in rest {
+                self.bitwriter.write(u32::from(b), 8, &mut self.output);
+            }
+        }
+        let mut bits_len = bits_len;
+        let mut bits = bits;
+        while bits_len > 0 {
+            let n = bits_len.min(32);
+            let v = if n == 32 {
+                bits as u32
+            } else {
+                (bits as u32) & ((1 << n) - 1)
+            };
+            self.bitwriter.write(v, n, &mut self.output);
+            bits >>= n;
+            bits_len -= n;
+        }
+        self.flush();
+    }
+
     fn encode_huffman(&mut self, tokens: &Vec<DeflateToken>, huffman_writer: &HuffmanWriter) {
         for token in tokens {
             match token {

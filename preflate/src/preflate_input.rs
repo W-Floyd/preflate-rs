@@ -72,6 +72,18 @@ impl PlainText {
         }
     }
 
+    /// `text` at stream position `pos`, after the dictionary `prefix` that precedes it.
+    pub(crate) fn with_prefix(prefix: &[u8], text: &[u8], pos: u64) -> Self {
+        let mut data = Vec::with_capacity(prefix.len() + text.len());
+        data.extend_from_slice(prefix);
+        data.extend_from_slice(text);
+        Self {
+            data,
+            prefix_length: prefix.len() as i32,
+            pos_offset: pos,
+        }
+    }
+
     /// A copy of the prefix and text[..end].
     pub(crate) fn head(&self, end: usize) -> Self {
         Self {

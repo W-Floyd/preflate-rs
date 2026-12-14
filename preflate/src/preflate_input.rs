@@ -130,6 +130,10 @@ impl PlainText {
             // special case for distance 1, just repeat the last byte n times
             let byte = self.data[self.data.len() - 1];
             self.data.resize(self.data.len() + len as usize, byte);
+        } else if dist >= 16 {
+            self.append_words::<16>(dist as usize, len as usize);
+        } else if dist >= 8 {
+            self.append_words::<8>(dist as usize, len as usize);
         } else if dist >= len {
             // no overlap
             self.data.extend_from_within(
@@ -147,6 +151,22 @@ impl PlainText {
             }
         }
         Ok(())
+    }
+
+    /// A memmove call per reference costs more than the copy, which is mostly short, so this
+    /// appends fixed-size words and drops what the last overshoots. With dist >= W each word
+    /// reads only bytes already written, even where source and destination overlap.
+    #[inline(always)]
+    fn append_words<const W: usize>(&mut self, dist: usize, len: usize) {
+        let end = self.data.len() + len;
+        self.data.reserve(len + W);
+        let mut src = self.data.len() - dist;
+        while self.data.len() < end {
+            let word: [u8; W] = self.data[src..src + W].try_into().unwrap();
+            self.data.extend_from_slice(&word);
+            src += W;
+        }
+        self.data.truncate(end);
     }
 }
 
@@ -272,6 +292,22 @@ mod tests {
         assert_eq!(data.total_length(), u64::from(u32::MAX) + 3);
         data.shrink_to_dictionary();
         assert_eq!(PreflateInput::new(&data).pos(), u64::from(u32::MAX) + 3);
+    }
+
+    #[test]
+    fn append_reference_matches_bytewise_copy() {
+        let start: Vec<u8> = (0..300u32).map(|i| (i * 7 + i / 13) as u8).collect();
+        for dist in 1..=40 {
+            for len in 3..=258 {
+                let mut data = PlainText::new_with_data(start.clone());
+                data.append_reference(dist, len).unwrap();
+                let mut want = start.clone();
+                for _ in 0..len {
+                    want.push(want[want.len() - dist as usize]);
+                }
+                assert_eq!(data.text(), &want[..], "dist {dist} len {len}");
+            }
+        }
     }
 
     #[test]

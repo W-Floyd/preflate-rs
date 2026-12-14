@@ -45,9 +45,9 @@ impl InternalPosition {
 }
 
 impl InternalPosition {
-    fn from_absolute(pos: u32, total_shift: i32) -> Self {
+    fn from_absolute(pos: u64, total_shift: i64) -> Self {
         Self {
-            pos: u16::try_from(pos as i32 - total_shift).unwrap(),
+            pos: u16::try_from(pos as i64 - total_shift).unwrap(),
         }
     }
 }
@@ -140,12 +140,12 @@ pub trait HashChain {
         input: &PreflateInput,
     ) -> impl Iterator<Item = u32> + 'a;
 
-    fn update_hash(&mut self, input: &[u8], pos: u32, length: u32);
+    fn update_hash(&mut self, input: &[u8], pos: u64, length: u32);
 
     /// Makes an empty chain's first update land at absolute position `pos` instead of 0.
     /// Lookups only follow the chain within the window, so a chain filled from at least a
     /// window before a position finds the same matches there as one filled from 0.
-    fn start_at(&mut self, pos: u32);
+    fn start_at(&mut self, pos: u64);
 
     fn checksum(&self, checksum: &mut DebugHash);
 }
@@ -153,7 +153,7 @@ pub trait HashChain {
 /// Default hash chain for a given hash function periodically normalizes the hash table
 pub struct HashChainDefault<H: HashImplementation> {
     hash_table: Box<HashTable>,
-    total_shift: i32,
+    total_shift: i64,
     hash: H,
 }
 
@@ -174,13 +174,13 @@ impl<H: HashImplementation> HashChainDefault<H> {
 
         self.hash_table.reshift::<DELTA>();
 
-        self.total_shift += DELTA as i32;
+        self.total_shift += DELTA as i64;
     }
 }
 
 impl<H: HashImplementation> HashChain for HashChainDefault<H> {
-    fn start_at(&mut self, pos: u32) {
-        self.total_shift = pos as i32 - 8;
+    fn start_at(&mut self, pos: u64) {
+        self.total_shift = pos as i64 - 8;
     }
 
     #[inline]
@@ -189,7 +189,7 @@ impl<H: HashImplementation> HashChain for HashChainDefault<H> {
         input: &PreflateInput,
     ) -> impl Iterator<Item = u32> + 'a {
         let ref_pos: InternalPosition =
-            InternalPosition::from_absolute(input.pos() + OFFSET, self.total_shift);
+            InternalPosition::from_absolute(input.pos() + u64::from(OFFSET), self.total_shift);
 
         // if we have a match that needs to be inserted at the head first before
         // we start walking the chain
@@ -249,10 +249,10 @@ impl<H: HashImplementation> HashChain for HashChainDefault<H> {
     }
 
     #[inline]
-    fn update_hash(&mut self, input: &[u8], pos: u32, length: u32) {
+    fn update_hash(&mut self, input: &[u8], pos: u64, length: u32) {
         assert!(length <= MAX_UPDATE_HASH_BATCH);
 
-        if pos as i32 - self.total_shift >= 0xfe08 {
+        if pos as i64 - self.total_shift >= 0xfe08 {
             self.reshift();
         }
 
@@ -271,7 +271,7 @@ impl<H: HashImplementation> HashChain for HashChainDefault<H> {
 pub struct HashChainLibflate4 {
     hash_table: Box<HashTable>,
     hash_table_3: Box<HashTable>,
-    total_shift: i32,
+    total_shift: i64,
 }
 
 impl HashChainLibflate4 {
@@ -291,15 +291,16 @@ const LIBFLATE_HASH_3: LibdeflateHash3Secondary = LibdeflateHash3Secondary {};
 const LIBFLATE_HASH_4: LibdeflateHash4 = LibdeflateHash4 {};
 
 impl HashChain for HashChainLibflate4 {
-    fn start_at(&mut self, pos: u32) {
-        self.total_shift = pos as i32 - 8;
+    fn start_at(&mut self, pos: u64) {
+        self.total_shift = pos as i64 - 8;
     }
 
     fn iterate<'a, const OFFSET: u32>(
         &'a self,
         input: &PreflateInput,
     ) -> impl Iterator<Item = u32> + 'a {
-        let ref_pos = InternalPosition::from_absolute(input.pos() + OFFSET, self.total_shift);
+        let ref_pos =
+            InternalPosition::from_absolute(input.pos() + u64::from(OFFSET), self.total_shift);
 
         // if we have a match that needs to be inserted at the head first before
         // we start walking the chain
@@ -364,16 +365,16 @@ impl HashChain for HashChainLibflate4 {
         //checksum.update_slice(&self.hash_table.chain_depth);
     }
 
-    fn update_hash(&mut self, input: &[u8], pos: u32, length: u32) {
+    fn update_hash(&mut self, input: &[u8], pos: u64, length: u32) {
         assert!(length <= MAX_UPDATE_HASH_BATCH);
 
-        if pos as i32 - self.total_shift >= 0xfe08 {
+        if pos as i64 - self.total_shift >= 0xfe08 {
             const DELTA: usize = 0x7e00;
 
             self.hash_table.reshift::<DELTA>();
             self.hash_table_3.reshift::<DELTA>();
 
-            self.total_shift += DELTA as i32;
+            self.total_shift += DELTA as i64;
         }
 
         let pos = InternalPosition::from_absolute(pos, self.total_shift);

@@ -123,7 +123,7 @@ pub trait HashChainHolder: Send {
     fn add_missing_previous_hash(&mut self, input: &PreflateInput);
 
     /// see HashChain::start_at
-    fn start_at(&mut self, pos: u32);
+    fn start_at(&mut self, pos: u64);
 
     /// debugging function to verify that the hash chain is correct
     #[allow(dead_code)]
@@ -172,7 +172,7 @@ impl HashChainHolder for () {
 
     fn add_missing_previous_hash(&mut self, _input: &PreflateInput) {}
 
-    fn start_at(&mut self, _pos: u32) {}
+    fn start_at(&mut self, _pos: u64) {}
 
     fn verify_hash(&self, _dist: Option<DeflateTokenReference>) {}
 
@@ -187,7 +187,7 @@ struct HashChainHolderImpl<H: HashChain> {
 }
 
 impl<H: HashChain + Send + 'static> HashChainHolder for HashChainHolderImpl<H> {
-    fn start_at(&mut self, pos: u32) {
+    fn start_at(&mut self, pos: u64) {
         self.hash.start_at(pos);
     }
 
@@ -317,7 +317,7 @@ impl<H: HashChain + Send + 'static> HashChainHolder for HashChainHolderImpl<H> {
 
         self.hash.update_hash(
             input.cur_chars(-(length as i32)),
-            input.pos() - length,
+            input.pos() - u64::from(length),
             length,
         );
     }
@@ -364,8 +364,8 @@ impl<H: HashChain> HashChainHolderImpl<H> {
         max_depth: u32,
         input: &PreflateInput,
     ) -> MatchResult {
-        let start_pos = input.pos() + OFFSET;
-        let max_len = std::cmp::min(input.total_length() - start_pos, MAX_MATCH);
+        let start_pos = input.pos() + u64::from(OFFSET);
+        let max_len = (input.total_length() - start_pos).min(u64::from(MAX_MATCH)) as u32;
         if max_len
             < std::cmp::max(
                 prev_len + 1,

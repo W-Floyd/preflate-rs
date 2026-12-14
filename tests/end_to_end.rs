@@ -639,3 +639,135 @@ fn chunked_analysis_of_large_stream() {
         }
     });
 }
+
+/// Raw deflate of `len` bytes made of slices of a 16 KiB base text at varied distances, so the
+/// hash chains are exercised throughout, generated as it is compressed so that the plain text
+/// is never held whole.
+fn compress_long_stream(len: u64, level: i32) -> Vec<u8> {
+    use libz_sys::*;
+    let base = generate_text(16 << 10);
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    let mut output = Vec::new();
+    unsafe {
+        let mut stream = MaybeUninit::<z_stream>::zeroed();
+        assert_eq!(
+            deflateInit2_(
+                stream.as_mut_ptr(),
+                level,
+                Z_DEFLATED,
+                -15,
+                8,
+                Z_DEFAULT_STRATEGY,
+                zlibVersion(),
+                std::mem::size_of::<z_stream>() as i32
+            ),
+            Z_OK
+        );
+        let z = stream.as_mut_ptr();
+        let mut out_buf = vec![0u8; 1 << 20];
+        let mut buf = Vec::with_capacity((16 << 20) + 4096);
+        let mut produced = 0u64;
+        loop {
+            buf.clear();
+            while buf.len() < 16 << 20 && produced + (buf.len() as u64) < len {
+                let n = 3 + next() % 400;
+                let off = next() % (base.len() - n);
+                buf.extend_from_slice(&base[off..off + n]);
+                buf.push(next() as u8);
+            }
+            buf.truncate(buf.len().min((len - produced) as usize));
+            produced += buf.len() as u64;
+            let flush = if produced == len {
+                Z_FINISH
+            } else {
+                Z_NO_FLUSH
+            };
+            (*z).next_in = buf.as_mut_ptr();
+            (*z).avail_in = buf.len() as u32;
+            loop {
+                (*z).next_out = out_buf.as_mut_ptr();
+                (*z).avail_out = out_buf.len() as u32;
+                let rc = deflate(z, flush);
+                assert!(rc == Z_OK || rc == Z_STREAM_END || rc == Z_BUF_ERROR);
+                output.extend_from_slice(&out_buf[..out_buf.len() - (*z).avail_out as usize]);
+                if (*z).avail_out != 0 {
+                    break;
+                }
+            }
+            if flush == Z_FINISH {
+                break;
+            }
+        }
+        assert_eq!(Z_OK, deflateEnd(z));
+    }
+    output
+}
+
+/// A single stream whose plain text passes 2^31 and 2^32 bytes, analyzed and recreated in
+/// 64 MiB chunks the way a caller streaming it would. Slow: run with
+/// `cargo test --release --test end_to_end -- --ignored --nocapture long_stream`.
+#[test]
+#[ignore]
+fn chunked_stream_past_4_gib() {
+    const PLAIN: u64 = (1 << 32) + (256 << 20);
+    const CHUNK: usize = 64 << 20;
+    let t = std::time::Instant::now();
+    for level in [1, 6] {
+        let compressed = compress_long_stream(PLAIN, level);
+        eprintln!(
+            "level {level}: {} MiB compressed in {:?}",
+            compressed.len() >> 20,
+            t.elapsed()
+        );
+        let mut analyzer = PreflateStreamProcessor::new(&PreflateConfig {
+            plain_text_limit: CHUNK,
+            verify_compression: false,
+            compression_effort_limit: None,
+            ..PreflateConfig::default()
+        });
+        let mut recreator = RecreateStreamProcessor::with_config(PreflateConfig {
+            plain_text_limit: CHUNK,
+            ..PreflateConfig::default()
+        });
+        let mut start = 0;
+        let mut plain = 0u64;
+        let mut correction_sizes = Vec::new();
+        while !analyzer.is_done() {
+            let r = analyzer
+                .decompress(&compressed[start..])
+                .unwrap_or_else(|e| panic!("level {level} at plain text {plain}: {e:?}"));
+            let text = analyzer.plain_text().text();
+            let (out, _) = recreator
+                .recompress(&mut Cursor::new(text), &r.corrections)
+                .unwrap_or_else(|e| panic!("level {level} at plain text {plain}: {e:?}"));
+            assert!(
+                out[..] == compressed[start..start + r.compressed_size],
+                "level {level} at plain text {plain}"
+            );
+            start += r.compressed_size;
+            let before = plain;
+            plain += text.len() as u64;
+            correction_sizes.push(r.corrections.len());
+            analyzer.shrink_to_dictionary();
+            if plain >> 29 != before >> 29 {
+                eprintln!("level {level}: {} MiB at {:?}", plain >> 20, t.elapsed());
+            }
+        }
+        assert_eq!(start, compressed.len());
+        assert_eq!(plain, PLAIN);
+        // Predictions past 2^31 and 2^32 must be as good as before: the text is uniform.
+        let first = correction_sizes[1];
+        let worst = correction_sizes[1..correction_sizes.len() - 1]
+            .iter()
+            .max()
+            .unwrap();
+        assert!(*worst < first * 2, "level {level}: {correction_sizes:?}");
+        eprintln!("level {level}: corrections {first}..{worst} bytes a chunk");
+    }
+}

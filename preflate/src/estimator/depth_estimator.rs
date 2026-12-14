@@ -29,7 +29,7 @@ pub trait HashTableDepthEstimator: Send {
 
 #[derive(DefaultBoxed)]
 struct MinizDepthEstimator {
-    positions: [u32; 4096],
+    positions: [u64; 4096],
 
     zero_chain_found: u32,
     nonzero_chain_found: u32,
@@ -49,7 +49,7 @@ impl HashTableDepthEstimator for MinizDepthEstimator {
 
                 for i in 0..length {
                     let length3hash = MiniZHash::default().get_hash(&chars[i as usize..]);
-                    self.positions[length3hash as usize] = pos + i;
+                    self.positions[length3hash as usize] = pos + u64::from(i);
                 }
             },
         );
@@ -60,7 +60,7 @@ impl HashTableDepthEstimator for MinizDepthEstimator {
         let dictpos = self.positions[length3hash as usize];
         let distance3 = input.pos() - dictpos;
 
-        if distance3 == token.dist() {
+        if distance3 == u64::from(token.dist()) {
             self.zero_chain_found += 1;
         } else {
             self.nonzero_chain_found += 1;
@@ -145,7 +145,7 @@ impl<H: HashImplementation> HashTableDepthEstimatorImpl<H> {
         l
     }
 
-    fn internal_update_hash(&mut self, chars: &[u8], pos: u32, length: u32) {
+    fn internal_update_hash(&mut self, chars: &[u8], pos: u64, length: u32) {
         debug_assert!(length as usize <= chars.len());
         if length as usize + H::NUM_HASH_BYTES - 1 >= chars.len() {
             // reached on of the stream so there will be no more matches
@@ -168,7 +168,7 @@ impl<H: HashImplementation> HashTableDepthEstimatorImpl<H> {
     }
 
     fn match_depth_internal(&self, token: DeflateTokenReference, input: &PreflateInput<'_>) -> u32 {
-        let match_pos = (input.pos() - token.dist()) as u16;
+        let match_pos = (input.pos() - u64::from(token.dist())) as u16;
 
         let h = self.hash.get_hash(input.cur_chars(0));
         let head = self.head[h as usize];
@@ -237,7 +237,7 @@ impl<H: HashImplementation + Send> HashTableDepthEstimator for HashTableDepthEst
 #[derive(DefaultBoxed)]
 struct HashTableDepthEstimatorLibdeflate {
     length4: HashTableDepthEstimatorImpl<LibdeflateHash4>,
-    head3: [u32; 65536],
+    head3: [u64; 65536],
 
     max_chain_found: u32,
 }
@@ -245,7 +245,7 @@ struct HashTableDepthEstimatorLibdeflate {
 const LIB_DEFLATE3_HASH: LibdeflateHash3Secondary = LibdeflateHash3Secondary {};
 
 impl HashTableDepthEstimatorLibdeflate {
-    fn internal_update_hash3(&mut self, chars: &[u8], pos: u32, length: u32) {
+    fn internal_update_hash3(&mut self, chars: &[u8], pos: u64, length: u32) {
         debug_assert!(length as usize <= chars.len());
         if length as usize + 3 - 1 >= chars.len() {
             // reached on of the stream so there will be no more matches
@@ -255,7 +255,7 @@ impl HashTableDepthEstimatorLibdeflate {
         for i in 0..length {
             let h = LIB_DEFLATE3_HASH.get_hash(&chars[i as usize..]);
 
-            self.head3[h as usize] = pos + i;
+            self.head3[h as usize] = pos + u64::from(i);
         }
     }
 }
@@ -280,7 +280,7 @@ impl HashTableDepthEstimator for HashTableDepthEstimatorLibdeflate {
         let length3hash = LIB_DEFLATE3_HASH.get_hash(input.cur_chars(0));
         let distance3 = input.pos() - self.head3[length3hash as usize];
 
-        let mdepth = if distance3 == token.dist() {
+        let mdepth = if distance3 == u64::from(token.dist()) {
             1
         } else {
             // anything length 3 should have matched before

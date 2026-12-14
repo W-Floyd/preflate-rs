@@ -783,7 +783,7 @@ fn predict_segment(
                           token: &DeflateToken,
                           len: u32,
                           input: &mut PreflateInput| {
-            if input.pos() - base + len <= warm_from {
+            if input.pos() - base + u64::from(len) <= u64::from(warm_from) {
                 input.advance(len);
             } else {
                 if !started {

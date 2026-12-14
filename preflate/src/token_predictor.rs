@@ -157,21 +157,27 @@ impl TokenPredictor {
         input.advance(len);
     }
 
-    /// Predicts and commits tokens until `end` as if every prediction were right, recording
-    /// those made with no pending reference before or after (see oracle::pack).
-    pub(crate) fn speculate(&mut self, end: u32, input: &mut PreflateInput, out: &mut Vec<u64>) {
-        while input.pos() < end && input.remaining() > 0 {
+    /// Predicts and commits tokens until `end` bytes past `base` as if every prediction were
+    /// right, recording those made with no pending reference before or after (see oracle::pack).
+    pub(crate) fn speculate(
+        &mut self,
+        base: u64,
+        end: u32,
+        input: &mut PreflateInput,
+        out: &mut Vec<u64>,
+    ) {
+        while input.pos() - base < u64::from(end) && input.remaining() > 0 {
             let pending_before = self.pending_reference;
             let token = self.predict_token(input);
             if pending_before.is_none() && self.pending_reference.is_none() {
-                out.push(oracle::pack(input.pos(), &token));
+                out.push(oracle::pack((input.pos() - base) as u32, &token));
             }
             self.commit_token(&token, input);
         }
     }
 
     /// see HashChain::start_at
-    pub(crate) fn start_at(&mut self, pos: u32) {
+    pub(crate) fn start_at(&mut self, pos: u64) {
         self.state.start_at(pos);
     }
 

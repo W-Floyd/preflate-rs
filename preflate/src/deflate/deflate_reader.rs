@@ -126,8 +126,12 @@ impl DeflateParser {
                 // if we get a plain-text too big error, also checkpoint back
                 // to how far we got and the next part of the plaintext will be put in the next chunk
                 if checkpoint.position == 0
-                    || (e.exit_code() != ExitCode::ShortRead
-                        && e.exit_code() != ExitCode::PlainTextLimit)
+                    || !matches!(
+                        e.exit_code(),
+                        ExitCode::ShortRead
+                            | ExitCode::PlainTextLimit
+                            | ExitCode::PlainTextWindowLimit
+                    )
                 {
                     return Err(e);
                 }

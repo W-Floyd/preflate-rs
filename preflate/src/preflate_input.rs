@@ -18,8 +18,8 @@ pub struct PlainText {
     /// how long the prefix is, after this the data starts
     prefix_length: i32,
 
-    /// the current position with regard to the shrinking dictionary
-    pos_offset: i32,
+    /// position of text() in the whole stream; u64 since chunked streams pass 4 GiB
+    pos_offset: u64,
 }
 
 impl std::fmt::Debug for PlainText {
@@ -56,8 +56,7 @@ impl PlainText {
     /// returns the dictionary to be used as a prefix for the next compression, which
     /// is a maximum of 32KB in size.
     pub fn shrink_to_dictionary(&mut self) {
-        //self.prefix_length = self.data.len() as i32;
-        self.pos_offset += self.data.len() as i32 - self.prefix_length;
+        self.pos_offset += self.len() as u64;
 
         let amount_to_keep = self.data.len().min(32768);
 
@@ -77,22 +76,20 @@ impl PlainText {
         self.data.len() - (self.prefix_length as usize)
     }
 
+    /// PreflateInput indexes the data held at once with i32, whatever the stream position.
     pub fn check_growth(&self, amount: usize) -> Result<()> {
-        let remaining = (i32::MAX as usize)
-            .saturating_sub(self.pos_offset as usize)
-            .saturating_sub(self.data.len());
-        if amount > remaining {
+        if amount > (i32::MAX as usize).saturating_sub(self.data.len()) {
             return err_exit_code(
-                ExitCode::PlainTextLimit,
-                "Plaintext position range exceeded",
+                ExitCode::PlainTextWindowLimit,
+                "Plaintext held at once exceeds 2 GiB",
             );
         }
         Ok(())
     }
 
     /// the total length of the data from the beginning
-    pub fn total_length(&self) -> u32 {
-        self.pos_offset as u32 + self.len() as u32
+    pub fn total_length(&self) -> u64 {
+        self.pos_offset + self.len() as u64
     }
 
     /// the data excluding the prefix
@@ -177,13 +174,13 @@ impl<'a> PreflateInput<'a> {
     }
 
     #[inline(always)]
-    pub fn pos(&self) -> u32 {
-        (self.pos + self.data.pos_offset - self.data.prefix_length) as u32
+    pub fn pos(&self) -> u64 {
+        (self.data.pos_offset + self.pos as u64) - self.data.prefix_length as u64
     }
 
     /// total length of the data all the way back to the beginning
     #[inline(always)]
-    pub fn total_length(&self) -> u32 {
+    pub fn total_length(&self) -> u64 {
         self.data.total_length()
     }
 
@@ -258,13 +255,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plaintext_growth_checks_signed_position_range() {
+    fn plaintext_growth_is_limited_by_data_held_not_position() {
         let mut data = PlainText::new();
-        data.pos_offset = i32::MAX - 1;
-        assert!(data.check_growth(1).is_ok());
-        assert!(data.check_growth(2).is_err());
-        data.append(&[1]);
-        assert!(data.check_growth(1).is_err());
+        data.pos_offset = u64::from(u32::MAX) + 1;
+        assert!(data.check_growth(i32::MAX as usize).is_ok());
+        assert_eq!(
+            data.check_growth(i32::MAX as usize + 1)
+                .unwrap_err()
+                .exit_code(),
+            ExitCode::PlainTextWindowLimit
+        );
+        data.append(&[1, 2]);
+        assert!(data.check_growth(i32::MAX as usize - 2).is_ok());
+        assert!(data.check_growth(i32::MAX as usize - 1).is_err());
+        assert_eq!(PreflateInput::new(&data).pos(), u64::from(u32::MAX) + 1);
+        assert_eq!(data.total_length(), u64::from(u32::MAX) + 3);
+        data.shrink_to_dictionary();
+        assert_eq!(PreflateInput::new(&data).pos(), u64::from(u32::MAX) + 3);
     }
 
     #[test]

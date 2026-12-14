@@ -65,6 +65,10 @@ pub enum ExitCode {
 
     /// The configured compression work budget was exhausted
     CompressionEffortLimit = 30,
+
+    /// More than 2 GiB of plain text held at once, as one chunk or a whole stream analyzed
+    /// without shrink_to_dictionary. Unlike PlainTextLimit, not configurable.
+    PlainTextWindowLimit = 31,
 }
 
 impl Display for ExitCode {

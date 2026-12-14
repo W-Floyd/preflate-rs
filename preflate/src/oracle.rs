@@ -46,7 +46,8 @@ const MIN_PLAIN_TEXT: usize = 1 << 18;
 #[cfg(test)]
 const MIN_PLAIN_TEXT: usize = 0;
 
-/// Packs a prediction at `pos` as `pos << 32 | 0` for a literal or `pos << 32 | len << 16 | dist`.
+/// Packs a prediction `pos` bytes into the chunk as `pos << 32 | 0` for a literal or
+/// `pos << 32 | len << 16 | dist`. Relative, since a chunk fits u32 but the stream may not.
 pub(crate) fn pack(pos: u32, token: &DeflateToken) -> u64 {
     let t = match token {
         DeflateToken::Literal(_) => 0,
@@ -62,7 +63,7 @@ struct Slots {
 }
 
 struct Shared {
-    base: u32,
+    base: u64,
     segments: usize,
     ahead: usize,
     next: AtomicUsize,
@@ -101,8 +102,9 @@ impl Oracle {
     /// The speculated token at `pos`, if the speculation reached `pos` with no pending
     /// reference on either side: 0 for a literal, else `len << 16 | dist`.
     #[inline]
-    pub(crate) fn lookup(&mut self, pos: u32) -> Option<u32> {
-        let seg = (pos.checked_sub(self.shared.base)? / SEGMENT_LEN) as usize;
+    pub(crate) fn lookup(&mut self, pos: u64) -> Option<u32> {
+        let pos = u32::try_from(pos.checked_sub(self.shared.base)?).ok()?;
+        let seg = (pos / SEGMENT_LEN) as usize;
         if self.seg != Some(seg) {
             if self.seg.is_some_and(|s| seg < s) {
                 return None;
@@ -237,7 +239,7 @@ fn speculate_segment(
     let mut predictor = TokenPredictor::new(params);
     let mut input = PreflateInput::new_at_prefix(plain_text);
     let prefix = plain_text.prefix().len() as u32;
-    let base = input.pos() + prefix;
+    let base = input.pos() + u64::from(prefix);
     let warm_from = (prefix + start).saturating_sub(WARM_UP_BYTES);
     input.advance(warm_from);
     predictor.start_at(input.pos());
@@ -249,7 +251,7 @@ fn speculate_segment(
     }
 
     let mut out = Vec::new();
-    predictor.speculate(base + end, &mut input, &mut out);
+    predictor.speculate(base, end, &mut input, &mut out);
     out
 }
 

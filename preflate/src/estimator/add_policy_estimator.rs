@@ -41,17 +41,17 @@ pub enum DictionaryAddPolicy {
 
 /// Check if we are crossing the 4k boundary. MiniZ in fast mode
 /// doesn't process the last 3 bytes before the 4k boundary for optimization reasons.
-pub fn cross_4k_boundary(pos: u32) -> bool {
+pub fn cross_4k_boundary(pos: u64) -> bool {
     (pos & 4095) >= 4093
 }
 
 impl DictionaryAddPolicy {
     /// Updates the hash based on the dictionary add policy
     #[inline(always)]
-    pub fn update_hash<U: FnMut(&[u8], u32, u32)>(
+    pub fn update_hash<U: FnMut(&[u8], u64, u32)>(
         self,
         input: &[u8],
-        pos: u32,
+        pos: u64,
         length: u32,
         mut update_fn: U,
     ) {
@@ -81,7 +81,11 @@ impl DictionaryAddPolicy {
                         update_fn(input, pos, length);
                     } else {
                         update_fn(input, pos, 1);
-                        update_fn(&input[length as usize - 1..], pos + length - 1, 1);
+                        update_fn(
+                            &input[length as usize - 1..],
+                            pos + u64::from(length) - 1,
+                            1,
+                        );
                     }
                 }
                 DictionaryAddPolicy::AddFirstExcept4kBoundary => {
@@ -92,7 +96,11 @@ impl DictionaryAddPolicy {
                 DictionaryAddPolicy::AddFirstWith32KBoundary => {
                     update_fn(input, pos, 1);
                     if is_at_32k_boundary(length, pos) {
-                        update_fn(&input[length as usize - 1..], pos + length - 1, 1);
+                        update_fn(
+                            &input[length as usize - 1..],
+                            pos + u64::from(length) - 1,
+                            1,
+                        );
                     }
                 }
             }
@@ -109,10 +117,10 @@ impl DictionaryAddPolicy {
 
 /// Check if the match is crossing the 32k boundary as which happens
 /// in zlibng.  
-fn is_at_32k_boundary(length: u32, pos: u32) -> bool {
+fn is_at_32k_boundary(length: u32, pos: u64) -> bool {
     length > 1
         && (((pos) & 0x7fff) <= (32768 - 0x106))
-        && (((pos + length) & 0x7fff) >= (32768 - 0x106))
+        && (((pos + u64::from(length)) & 0x7fff) >= (32768 - 0x106))
 }
 
 /// When adding matches to the dictionary, some of the fast variants
@@ -171,8 +179,8 @@ pub(super) fn estimate_add_policy(token_blocks: &[DeflateTokenBlock]) -> Diction
                             //
                             // These bytes are neither added to the dictionary
                             // nor are matches looked for in this region.
-                            if cross_4k_boundary(current_offset)
-                                || cross_4k_boundary(current_offset - r.dist())
+                            if cross_4k_boundary(u64::from(current_offset))
+                                || cross_4k_boundary(u64::from(current_offset - r.dist()))
                             {
                                 block_4k = false;
                             }
@@ -195,7 +203,7 @@ pub(super) fn estimate_add_policy(token_blocks: &[DeflateTokenBlock]) -> Diction
                             }
 
                             let last = LAST_ADDED
-                                | if is_at_32k_boundary(r.len(), current_offset) {
+                                | if is_at_32k_boundary(r.len(), u64::from(current_offset)) {
                                     LAST_32K
                                 } else {
                                     0

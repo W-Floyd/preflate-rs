@@ -97,7 +97,22 @@ impl DeflateParser {
         effort: &mut Option<u64>,
     ) -> Result<DeflateContents> {
         let mut blocks = Vec::new();
+        let compressed_size =
+            self.parse_blocks(compressed_data, effort, &mut |block, _| blocks.push(block))?;
+        Ok(DeflateContents {
+            compressed_size,
+            blocks,
+        })
+    }
 
+    /// parse_with_effort, handing each whole block to sink as it is parsed, with the plain
+    /// text so far; returns the compressed size. Blocks handed over are never rolled back.
+    pub fn parse_blocks(
+        &mut self,
+        compressed_data: &[u8],
+        effort: &mut Option<u64>,
+        sink: &mut dyn FnMut(DeflateTokenBlock, &PlainText),
+    ) -> Result<usize> {
         let mut cursor = &mut Cursor::new(compressed_data);
 
         // our first checkpoint is right at the beginning so that if we get to the
@@ -114,7 +129,7 @@ impl DeflateParser {
             self.bit_reader.get(8 - bits_left, cursor)?;
         }
 
-        match self.read_blocks_internal(&mut cursor, &mut blocks, &mut checkpoint, effort) {
+        match self.read_blocks_internal(&mut cursor, sink, &mut checkpoint, effort) {
             Err(e) => {
                 // reset back to known good checkpoint before returning the error.
                 // this allows callers to try again once they have more data
@@ -144,29 +159,24 @@ impl DeflateParser {
                     checkpoint.position as usize
                 };
 
-                return Ok(DeflateContents {
-                    compressed_size,
-                    blocks,
-                });
+                return Ok(compressed_size);
             }
             Ok(()) => {}
         }
 
         self.bit_reader.undo_read_ahead(&mut cursor);
 
-        Ok(DeflateContents {
-            compressed_size: cursor.position() as usize,
-            blocks,
-        })
+        Ok(cursor.position() as usize)
     }
 
     fn read_blocks_internal(
         &mut self,
         reader: &mut Cursor<&[u8]>,
-        blocks: &mut Vec<DeflateTokenBlock>,
+        sink: &mut dyn FnMut(DeflateTokenBlock, &PlainText),
         checkpoint: &mut Checkpoint,
         effort: &mut Option<u64>,
     ) -> Result<()> {
+        let mut blocks = 0;
         loop {
             if self.state == DeflateParserState::StartBlock {
                 charge_effort(effort, 512)?;
@@ -181,13 +191,14 @@ impl DeflateParser {
                 }
             };
 
-            if blocks.len() == MAX_BLOCKS_PER_CHUNK {
+            if blocks == MAX_BLOCKS_PER_CHUNK {
                 return err_exit_code(
                     ExitCode::InvalidPredictionData,
                     "Block count exceeds per-chunk limit",
                 );
             }
 
+            let block;
             match mode {
                 0 => {
                     let padding_bits = self.bit_reader.read_padding_bits();
@@ -225,10 +236,10 @@ impl DeflateParser {
                         self.plain_text.push(b);
                     }
 
-                    blocks.push(DeflateTokenBlock {
+                    block = DeflateTokenBlock {
                         block_type: DeflateTokenBlockType::Stored { uncompressed },
                         last,
-                    });
+                    };
                 }
                 1 => {
                     // some compressors don't flush blocks at all if they are using static huffman encoding
@@ -247,13 +258,13 @@ impl DeflateParser {
                     )
                     .context()?;
 
-                    blocks.push(DeflateTokenBlock {
+                    block = DeflateTokenBlock {
                         block_type: DeflateTokenBlockType::Huffman {
                             tokens,
                             huffman_type: DeflateHuffmanType::Static,
                         },
                         last,
-                    });
+                    };
                 }
 
                 2 => {
@@ -277,13 +288,13 @@ impl DeflateParser {
                     )
                     .context()?;
 
-                    blocks.push(DeflateTokenBlock {
+                    block = DeflateTokenBlock {
                         block_type: DeflateTokenBlockType::Huffman {
                             tokens,
                             huffman_type: DeflateHuffmanType::Dynamic { huffman_encoding },
                         },
                         last,
-                    });
+                    };
                 }
 
                 _ => return err_exit_code(ExitCode::InvalidDeflate, "Invalid block type"),
@@ -301,6 +312,8 @@ impl DeflateParser {
             }
 
             *checkpoint = self.checkpoint(reader);
+            blocks += 1;
+            sink(block, &self.plain_text);
         }
     }
 }

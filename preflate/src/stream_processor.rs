@@ -7,6 +7,8 @@
 //! Responsible for performing preflate and recreation on a chunk by chunk basis
 
 use std::io::{BufRead, Cursor};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use crate::cabac::vp8::{VP8Reader, VP8Writer};
 use bitcode::{Decode, Encode};
@@ -160,6 +162,7 @@ pub struct PreflateStreamProcessor {
     correction_limit: usize,
     remaining_effort: Option<u64>,
     parallel: bool,
+    plain_text_limit: usize,
 }
 
 impl PreflateStreamProcessor {
@@ -174,6 +177,7 @@ impl PreflateStreamProcessor {
             correction_limit: config.correction_limit,
             remaining_effort: config.compression_effort_limit,
             parallel: config.parallel,
+            plain_text_limit: config.plain_text_limit,
             validator: if config.verify_compression {
                 Some(RecreateStreamProcessor::with_config(*config))
             } else {
@@ -280,7 +284,15 @@ impl PreflateStreamProcessor {
         compressed_data: &[u8],
         effort: &mut Option<u64>,
     ) -> Result<PreflateStreamChunkResult> {
-        let mut contents = self.parser.parse_with_effort(compressed_data, effort)?;
+        let (mut contents, overlapped) = if self.predictor.is_some() && self.can_overlap(effort) {
+            let (contents, cabac_encoded) = self.parse_and_predict(compressed_data, effort)?;
+            (contents, Some(cabac_encoded))
+        } else {
+            (
+                self.parser.parse_with_effort(compressed_data, effort)?,
+                None,
+            )
+        };
 
         if self.predictor.is_none() {
             // Up to six hash-table candidates traverse the plaintext in the estimator.
@@ -291,25 +303,31 @@ impl PreflateStreamProcessor {
         }
 
         if let Some(predictor) = &mut self.predictor {
-            let mut cabac_encoded = Vec::new();
-            let mut cabac_encoder =
-                PredictionEncoderCabac::new(VP8Writer::new(&mut cabac_encoded).unwrap());
-            charge_prediction_effort(effort, &contents.blocks, predictor.max_chain())?;
-            let plain_text = self.parser.plain_text();
+            let cabac_encoded = if let Some(cabac_encoded) = overlapped {
+                cabac_encoded
+            } else {
+                let mut cabac_encoded = Vec::new();
+                let mut cabac_encoder =
+                    PredictionEncoderCabac::new(VP8Writer::new(&mut cabac_encoded).unwrap());
+                charge_prediction_effort(effort, &contents.blocks, predictor.max_chain())?;
+                let plain_text = self.parser.plain_text();
 
-            // we are missing the last couple hashes in the dictionary since we didn't
-            // have the full plaintext yet.
-            predictor.add_missing_previous_hash(&PreflateInput::new(plain_text));
+                // we are missing the last couple hashes in the dictionary since we didn't
+                // have the full plaintext yet.
+                predictor.add_missing_previous_hash(&PreflateInput::new(plain_text));
 
-            predict_blocks_parallel(
-                &contents.blocks,
-                predictor,
-                &mut cabac_encoder,
-                plain_text,
-                self.parallel,
-            )?;
+                predict_blocks_parallel(
+                    &contents.blocks,
+                    predictor,
+                    &mut cabac_encoder,
+                    plain_text,
+                    self.parallel,
+                )?;
 
-            cabac_encoder.finish();
+                cabac_encoder.finish();
+                drop(cabac_encoder);
+                cabac_encoded
+            };
             if cabac_encoded.len() > self.correction_limit {
                 return Err(PreflateError::new(
                     ExitCode::InvalidPredictionData,
@@ -424,6 +442,400 @@ impl PreflateStreamProcessor {
                 parameters: Some(params),
                 blocks: contents.blocks,
             })
+        }
+    }
+
+    /// Whether parse_and_predict may run this chunk. Parsing and prediction then charge the
+    /// budget in another order, so it must cover the worst case, where no charge can fail.
+    fn can_overlap(&self, effort: &Option<u64>) -> bool {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        if !self.parallel
+            || threads < 2
+            || self.plain_text_limit < PARALLEL_MIN_PLAIN_TEXT
+            || self.parser.plain_text().len() != 0
+        {
+            return false;
+        }
+        let max_chain = u64::from(self.predictor.as_ref().unwrap().max_chain());
+        let worst = (self.plain_text_limit as u64)
+            .saturating_mul(2 * max_chain + 10)
+            .saturating_add(512 * (MAX_BLOCKS_PER_CHUNK as u64 + 1));
+        effort.is_none_or(|e| e >= worst)
+    }
+
+    /// Parses a continuation chunk while predicting it, giving the corrections that parsing
+    /// then predict_blocks_parallel would. Each segment is predicted on a worker once
+    /// LOOKAHEAD bytes past it are parsed, from a copy of its plain text, and the corrections
+    /// are encoded in stream order as segments finish.
+    fn parse_and_predict(
+        &mut self,
+        compressed_data: &[u8],
+        effort: &mut Option<u64>,
+    ) -> Result<(DeflateContents, Vec<u8>)> {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let target = (OVERLAP_SEGMENT_BYTES / threads)
+            .min(self.plain_text_limit / (threads * SEGMENTS_PER_THREAD))
+            .clamp(WARM_UP_BYTES as usize, OVERLAP_SEGMENT_BYTES / 2) as u64;
+        let parser = &mut self.parser;
+        let predictor = self.predictor.as_mut().unwrap();
+        let params = *predictor.params();
+        let max_chain = predictor.max_chain();
+        let mut cabac_encoded = Vec::new();
+
+        let abort = AtomicBool::new(false);
+        let (job_tx, job_rx) = mpsc::channel::<SegmentJob>();
+        let job_rx = Mutex::new(job_rx);
+        let (msg_tx, msg_rx) = mpsc::channel::<SegmentMsg>();
+
+        let (parsed, encoded, segments) = std::thread::scope(|s| {
+            let (abort, job_rx, params) = (&abort, &job_rx, &params);
+            for _ in 1..threads {
+                let msg_tx = msg_tx.clone();
+                s.spawn(move || {
+                    loop {
+                        // the guard must drop before the job runs
+                        let job = job_rx.lock().unwrap().recv();
+                        let Ok(job) = job else { break };
+                        if abort.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let r = predict_piece(&job, params)
+                            .map(|(rec, p)| (rec, p.escaped(), job.last.then_some(p)));
+                        let _ = msg_tx.send(SegmentMsg::Done(job.k, r));
+                    }
+                });
+            }
+            let encoder = s.spawn(|| {
+                let r = encode_in_order(predictor, &mut cabac_encoded, msg_rx);
+                if r.is_err() {
+                    abort.store(true, Ordering::Relaxed);
+                }
+                r
+            });
+
+            let mut d = Dispatcher {
+                target,
+                chunk_start: parser.plain_text().total_length(),
+                text_len: 0,
+                segments: Vec::new(),
+                open: Segment::default(),
+                awaiting: None,
+                job_tx,
+                msg_tx,
+            };
+            d.open.start = d.chunk_start;
+            let parsed = parser.parse_blocks(compressed_data, effort, &mut |block, text| {
+                d.add(block, text)
+            });
+            if parsed.is_ok() {
+                d.finish(parser.plain_text());
+            } else {
+                abort.store(true, Ordering::Relaxed);
+                let _ = d.msg_tx.send(SegmentMsg::Abort);
+            }
+            let segments = std::mem::take(&mut d.segments);
+            drop(d);
+            let encoded = match encoder.join() {
+                Ok(r) => r,
+                Err(p) => std::panic::resume_unwind(p),
+            };
+            (parsed, encoded, segments)
+        });
+
+        let compressed_size = parsed?;
+        let (escaped, last) = encoded?;
+        if let Some(last) = last {
+            *predictor = last;
+            predictor.add_escaped(escaped);
+        }
+
+        let mut blocks = Vec::new();
+        for segment in segments {
+            let segment = Arc::try_unwrap(segment).ok().unwrap();
+            blocks.extend(segment.blocks);
+        }
+        charge_prediction_effort(effort, &blocks, max_chain)?;
+
+        Ok((
+            DeflateContents {
+                compressed_size,
+                blocks,
+            },
+            cabac_encoded,
+        ))
+    }
+}
+
+/// Bytes past a segment's end its plain text copy holds, so that predictions near the end see
+/// the same: matches look MAX_MATCH ahead, hash updates up to MAX_UPDATE_HASH_BATCH plus the
+/// hash's bytes.
+const LOOKAHEAD: u64 = 1024;
+
+/// Divided by the threads, the segment length parse_and_predict aims for. With many threads
+/// the parse limits a chunk, and smaller segments leave less to predict after it ends; with
+/// few, prediction does, and larger segments repeat less warm-up.
+const OVERLAP_SEGMENT_BYTES: usize = 2 << 20;
+
+#[derive(Default)]
+struct Segment {
+    blocks: Vec<DeflateTokenBlock>,
+    /// stream position of each block
+    starts: Vec<u64>,
+    start: u64,
+    end: u64,
+}
+
+struct SegmentJob {
+    k: usize,
+    /// the segment before, whose blocks from warm_block on warm the hash chain up
+    prev: Option<Arc<Segment>>,
+    warm_block: usize,
+    segment: Arc<Segment>,
+    /// plain text from prev.starts[warm_block], or from the prefix for the first segment,
+    /// to LOOKAHEAD past the segment or the end of the chunk
+    piece: PlainText,
+    /// holds the chunk's last block
+    last: bool,
+}
+
+#[allow(clippy::type_complexity)]
+enum SegmentMsg {
+    First(SegmentJob),
+    Done(
+        usize,
+        Result<(RecordingEncoder, bool, Option<TokenPredictor>)>,
+    ),
+    Total(usize),
+    Abort,
+}
+
+/// Cuts parsed blocks into segments and hands each out once LOOKAHEAD bytes past it are
+/// parsed: the first to the encoder thread, which predicts it with the chunk's predictor,
+/// the rest to workers.
+struct Dispatcher {
+    target: u64,
+    chunk_start: u64,
+    text_len: usize,
+    segments: Vec<Arc<Segment>>,
+    open: Segment,
+    /// closed, waiting for LOOKAHEAD bytes after it
+    awaiting: Option<Segment>,
+    job_tx: mpsc::Sender<SegmentJob>,
+    msg_tx: mpsc::Sender<SegmentMsg>,
+}
+
+impl Dispatcher {
+    fn add(&mut self, block: DeflateTokenBlock, text: &PlainText) {
+        self.open.blocks.push(block);
+        self.open
+            .starts
+            .push(self.chunk_start + self.text_len as u64);
+        self.text_len = text.len();
+        self.open.end = self.chunk_start + self.text_len as u64;
+
+        if let Some(a) = &self.awaiting
+            && self.open.end - a.end >= LOOKAHEAD
+        {
+            let a = self.awaiting.take().unwrap();
+            self.dispatch(a, false, text);
+        }
+        // target >= WARM_UP_BYTES > LOOKAHEAD, so the segment before is out by now
+        if self.open.end - self.open.start >= self.target {
+            debug_assert!(self.awaiting.is_none());
+            let next = Segment {
+                start: self.open.end,
+                end: self.open.end,
+                ..Segment::default()
+            };
+            self.awaiting = Some(std::mem::replace(&mut self.open, next));
+        }
+    }
+
+    fn finish(&mut self, text: &PlainText) {
+        if let Some(a) = self.awaiting.take() {
+            let last = self.open.blocks.is_empty();
+            self.dispatch(a, last, text);
+        }
+        if !self.open.blocks.is_empty() || self.segments.is_empty() {
+            let open = std::mem::take(&mut self.open);
+            self.dispatch(open, true, text);
+        }
+        let _ = self.msg_tx.send(SegmentMsg::Total(self.segments.len()));
+    }
+
+    fn dispatch(&mut self, segment: Segment, last: bool, text: &PlainText) {
+        let k = self.segments.len();
+        let end = ((segment.end + LOOKAHEAD).min(self.chunk_start + self.text_len as u64)
+            - self.chunk_start) as usize;
+        let segment = Arc::new(segment);
+        if k == 0 {
+            let _ = self.msg_tx.send(SegmentMsg::First(SegmentJob {
+                k,
+                prev: None,
+                warm_block: 0,
+                segment: segment.clone(),
+                piece: text.head(end),
+                last,
+            }));
+        } else {
+            // every segment spans at least WARM_UP_BYTES, so the warm-up starts in prev
+            let prev = self.segments[k - 1].clone();
+            let warm_from = segment.start - u64::from(WARM_UP_BYTES);
+            let warm_block = prev.starts.partition_point(|&s| s <= warm_from) - 1;
+            let start = (prev.starts[warm_block] - self.chunk_start) as usize;
+            let _ = self.job_tx.send(SegmentJob {
+                k,
+                prev: Some(prev),
+                warm_block,
+                segment: segment.clone(),
+                piece: text.slice(start, end),
+                last,
+            });
+        }
+        self.segments.push(segment);
+    }
+}
+
+/// Predicts a segment after the first with a predictor of its own, warmed up as
+/// predict_segment does.
+fn predict_piece(
+    job: &SegmentJob,
+    params: &TokenPredictorParameters,
+) -> Result<(RecordingEncoder, TokenPredictor)> {
+    let mut predictor = TokenPredictor::new(params);
+    let mut input = PreflateInput::new(&job.piece);
+    let prev = job.prev.as_ref().unwrap();
+    warm_up(
+        &mut predictor,
+        &prev.blocks[job.warm_block..],
+        job.segment.start - u64::from(WARM_UP_BYTES),
+        &mut input,
+    );
+    let mut recorder = RecordingEncoder::default();
+    predict_segment_blocks(
+        &job.segment.blocks,
+        job.last,
+        &mut predictor,
+        &mut recorder,
+        &mut input,
+    )?;
+    Ok((recorder, predictor))
+}
+
+/// Predicts the first segment with `predictor` and replays the others' corrections after it
+/// in order. Returns whether any segment escaped and, if there were several, the last one's
+/// predictor, to continue the stream with.
+fn encode_in_order(
+    predictor: &mut TokenPredictor,
+    out: &mut Vec<u8>,
+    rx: mpsc::Receiver<SegmentMsg>,
+) -> Result<(bool, Option<TokenPredictor>)> {
+    let mut encoder = PredictionEncoderCabac::new(VP8Writer::new(out).unwrap());
+    let mut done = Vec::new();
+    let mut first_done = false;
+    let mut next = 1;
+    let mut total = usize::MAX;
+    let mut escaped = false;
+    let mut last = None;
+    while !first_done || next < total {
+        match rx.recv() {
+            Ok(SegmentMsg::First(job)) => {
+                let mut input = PreflateInput::new(&job.piece);
+                // we are missing the last couple hashes in the dictionary since we didn't
+                // have the full plaintext yet.
+                predictor.add_missing_previous_hash(&input);
+                predict_segment_blocks(
+                    &job.segment.blocks,
+                    job.last,
+                    predictor,
+                    &mut encoder,
+                    &mut input,
+                )?;
+                escaped = predictor.escaped();
+                first_done = true;
+            }
+            Ok(SegmentMsg::Done(k, r)) => {
+                if done.len() <= k {
+                    done.resize_with(k + 1, || None);
+                }
+                done[k] = Some(r);
+            }
+            Ok(SegmentMsg::Total(n)) => total = n,
+            Ok(SegmentMsg::Abort) | Err(_) => {
+                return Err(PreflateError::new(ExitCode::InvalidDeflate, "parse failed"));
+            }
+        }
+        while first_done && next < done.len() && done[next].is_some() {
+            let (recorder, segment_escaped, segment_predictor) = done[next].take().unwrap()?;
+            recorder.replay(&mut encoder);
+            escaped |= segment_escaped;
+            last = segment_predictor.or(last);
+            next += 1;
+        }
+    }
+    encoder.finish();
+    Ok((escaped, last))
+}
+
+/// predict_block_range over a segment's blocks; last if they end the chunk.
+fn predict_segment_blocks(
+    blocks: &[DeflateTokenBlock],
+    last: bool,
+    token_predictor: &mut TokenPredictor,
+    encoder: &mut impl PredictionEncoder,
+    input: &mut PreflateInput,
+) -> Result<()> {
+    for (i, block) in blocks.iter().enumerate() {
+        let last = last && i == blocks.len() - 1;
+        token_predictor.predict_block(block, encoder, input, last)?;
+        encoder.encode_correction_bool(CodecCorrection::EndOfChunk, last, input.remaining() == 0);
+    }
+    if last {
+        assert!(input.remaining() == 0);
+    }
+    Ok(())
+}
+
+/// Fills the hash chain from blocks, which start at input, with the tokens that end past
+/// warm_from, so that lookups after it find what a predictor run from the start would.
+fn warm_up(
+    predictor: &mut TokenPredictor,
+    blocks: &[DeflateTokenBlock],
+    warm_from: u64,
+    input: &mut PreflateInput,
+) {
+    let mut started = false;
+    let mut commit = |predictor: &mut TokenPredictor,
+                      token: &DeflateToken,
+                      len: u32,
+                      input: &mut PreflateInput| {
+        if input.pos() + u64::from(len) <= warm_from {
+            input.advance(len);
+        } else {
+            if !started {
+                predictor.start_at(input.pos());
+                started = true;
+            }
+            predictor.commit_token(token, input);
+        }
+    };
+
+    for block in blocks {
+        match &block.block_type {
+            DeflateTokenBlockType::Stored { uncompressed } => {
+                for &c in uncompressed.iter() {
+                    commit(predictor, &DeflateToken::Literal(c), 1, input);
+                }
+            }
+            DeflateTokenBlockType::Huffman { tokens, .. } => {
+                for t in tokens.iter() {
+                    let len = match t {
+                        DeflateToken::Literal(_) => 1,
+                        DeflateToken::Reference(r) => r.len(),
+                    };
+                    commit(predictor, t, len, input);
+                }
+            }
         }
     }
 }
@@ -777,41 +1189,12 @@ fn predict_segment(
             b -= 1;
         }
         input.advance(block_start[b]);
-
-        let mut started = false;
-        let mut commit = |predictor: &mut TokenPredictor,
-                          token: &DeflateToken,
-                          len: u32,
-                          input: &mut PreflateInput| {
-            if input.pos() - base + u64::from(len) <= u64::from(warm_from) {
-                input.advance(len);
-            } else {
-                if !started {
-                    predictor.start_at(input.pos());
-                    started = true;
-                }
-                predictor.commit_token(token, input);
-            }
-        };
-
-        for block in &blocks[b..first] {
-            match &block.block_type {
-                DeflateTokenBlockType::Stored { uncompressed } => {
-                    for &c in uncompressed.iter() {
-                        commit(&mut predictor, &DeflateToken::Literal(c), 1, &mut input);
-                    }
-                }
-                DeflateTokenBlockType::Huffman { tokens, .. } => {
-                    for t in tokens.iter() {
-                        let len = match t {
-                            DeflateToken::Literal(_) => 1,
-                            DeflateToken::Reference(r) => r.len(),
-                        };
-                        commit(&mut predictor, t, len, &mut input);
-                    }
-                }
-            }
-        }
+        warm_up(
+            &mut predictor,
+            &blocks[b..first],
+            base + u64::from(warm_from),
+            &mut input,
+        );
     }
 
     let mut recorder = RecordingEncoder::default();

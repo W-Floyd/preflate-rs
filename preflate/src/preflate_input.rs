@@ -72,6 +72,25 @@ impl PlainText {
         }
     }
 
+    /// A copy of the prefix and text[..end].
+    pub(crate) fn head(&self, end: usize) -> Self {
+        Self {
+            data: self.data[..self.prefix_length as usize + end].to_vec(),
+            prefix_length: self.prefix_length,
+            pos_offset: self.pos_offset,
+        }
+    }
+
+    /// A copy of text[start..end], without a prefix, at its place in the stream.
+    pub(crate) fn slice(&self, start: usize, end: usize) -> Self {
+        let p = self.prefix_length as usize;
+        Self {
+            data: self.data[p + start..p + end].to_vec(),
+            prefix_length: 0,
+            pos_offset: self.pos_offset + start as u64,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.data.len() - (self.prefix_length as usize)
     }

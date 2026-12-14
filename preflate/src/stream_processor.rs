@@ -246,15 +246,40 @@ impl PreflateStreamProcessor {
                 "warm-up shorter than the window",
             ));
         }
-        let mut predictor = TokenPredictor::new(self.predictor.as_ref().unwrap().params());
-        warm_up(
-            &mut predictor,
-            &contents.blocks,
-            end.saturating_sub(u64::from(WARM_UP_BYTES)),
-            &mut input,
-        );
+        let params = *self.predictor.as_ref().unwrap().params();
+        let warm_from = end.saturating_sub(u64::from(WARM_UP_BYTES));
+        let mut predictor = TokenPredictor::new(&params);
+        warm_up(&mut predictor, &contents.blocks, warm_from, &mut input);
+        // the validator recompresses each chunk as recreation would: warmed alike
+        let validator = self.validator.as_ref().map(|v| {
+            let mut p = TokenPredictor::new(&params);
+            warm_up(
+                &mut p,
+                &contents.blocks,
+                warm_from,
+                &mut PreflateInput::new(plain_text),
+            );
+            (v.config, p)
+        });
         self.predictor = Some(predictor);
         self.parser.shrink_to_dictionary();
+        if let Some((config, p)) = validator {
+            let skip = self.next_skip_bits();
+            let boundary = if skip > 0 {
+                compressed_data[contents.compressed_size]
+            } else {
+                0
+            };
+            let text = self.parser.plain_text();
+            self.validator = Some(RecreateStreamProcessor::resumed(
+                config,
+                p,
+                text.prefix(),
+                text.total_length(),
+                boundary,
+                skip,
+            ));
+        }
         Ok(contents.compressed_size)
     }
 
@@ -932,6 +957,33 @@ pub struct RecreateStreamProcessor {
 impl RecreateStreamProcessor {
     pub fn new() -> Self {
         Self::with_config(PreflateConfig::default())
+    }
+
+    /// A recreator at a block boundary a resumed analysis was warmed to: `predictor` warmed
+    /// as its was, `dictionary` the plain text before, ending at `position`, and the first
+    /// `skip_bits` bits of the byte holding the boundary, the block before's end, pending.
+    fn resumed(
+        config: PreflateConfig,
+        predictor: TokenPredictor,
+        dictionary: &[u8],
+        position: u64,
+        boundary_byte: u8,
+        skip_bits: u32,
+    ) -> Self {
+        let mut writer = DeflateWriter::new();
+        if skip_bits > 0 {
+            writer.append_bits(
+                &[],
+                u64::from(boundary_byte) & ((1 << skip_bits) - 1),
+                skip_bits,
+            );
+        }
+        Self {
+            predictor: Some(predictor),
+            writer,
+            plain_text: PlainText::with_prefix(dictionary, &[], position),
+            config,
+        }
     }
 
     pub fn with_config(config: PreflateConfig) -> Self {
@@ -2150,9 +2202,11 @@ fn verify_resume_matches_sequential() {
     let mut resumed = 0;
     for name in names {
         let v = read_file(&name);
+        // verified on both sides: a resumed processor's validator recompresses each chunk
+        // from a recreator warmed alike, and test builds assert it gives the stream's bytes
         let config = PreflateConfig {
             plain_text_limit: 64 << 10,
-            verify_compression: false,
+            verify_compression: true,
             ..PreflateConfig::default()
         };
         let mut seq = PreflateStreamProcessor::new(&config);

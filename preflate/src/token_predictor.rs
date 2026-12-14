@@ -19,10 +19,12 @@ use crate::{
         preflate_parameter_estimator::{BlockTypeStrategy, TokenPredictorParameters},
         preflate_parse_config::MatchingType,
     },
+    hash_chain::MAX_UPDATE_HASH_BATCH,
     hash_chain_holder::{HashChainHolder, MatchResult, new_hash_chain_holder},
+    link_chain::Publisher,
     oracle::{self, Oracle},
     preflate_error::{AddContext, ExitCode, PreflateError, Result, err_exit_code},
-    preflate_input::PreflateInput,
+    preflate_input::{PlainText, PreflateInput},
     statistical_codec::{CodecCorrection, PredictionDecoder, PredictionEncoder},
     tree_predictor::{predict_tree_for_block, recreate_tree_for_block},
 };
@@ -40,6 +42,8 @@ pub struct TokenPredictor {
     pending_reference: Option<DeflateTokenReference>,
     max_token_count: u32,
     oracle: Option<Oracle>,
+    /// set while `state` walks links, which need no updates (see link_chain.rs)
+    publisher: Option<Publisher>,
     /// whether any reference so far was encoded with `DIST_ESCAPE`
     escaped: bool,
 }
@@ -64,6 +68,7 @@ impl TokenPredictor {
             pending_reference: None,
             max_token_count: params.max_token_count.into(),
             oracle: None,
+            publisher: None,
             escaped: false,
         }
     }
@@ -179,6 +184,30 @@ impl TokenPredictor {
     /// see HashChain::start_at
     pub(crate) fn start_at(&mut self, pos: u64) {
         self.state.start_at(pos);
+    }
+
+    /// Swaps in another hash chain, with `publisher` if it walks links.
+    pub(crate) fn replace_chain(
+        &mut self,
+        state: Box<dyn HashChainHolder>,
+        publisher: Option<Publisher>,
+    ) -> Box<dyn HashChainHolder> {
+        self.publisher = publisher;
+        std::mem::replace(&mut self.state, state)
+    }
+
+    /// Refills the hash chain from the dictionary before `plain_text`, as a predictor carried
+    /// over from the previous chunk would have it where oracle::position_determined.
+    pub(crate) fn warm_up_dictionary(&mut self, plain_text: &PlainText) {
+        self.state = new_hash_chain_holder(&self.params);
+        let mut warm = PreflateInput::new_at_prefix(plain_text);
+        self.state.start_at(warm.pos());
+        let mut left = plain_text.prefix().len() as u32;
+        while left > 0 {
+            let n = left.min(MAX_UPDATE_HASH_BATCH);
+            self.skip_hash(n, &mut warm);
+            left -= n;
+        }
     }
 
     pub fn add_missing_previous_hash(&mut self, input: &PreflateInput) {
@@ -715,7 +744,16 @@ impl TokenPredictor {
         Ok(DeflateTokenReference::new(MIN_MATCH, 1))
     }
 
+    #[inline(always)]
     pub(crate) fn commit_token(&mut self, token: &DeflateToken, input: &mut PreflateInput) {
+        if let Some(p) = &mut self.publisher {
+            p.publish(input.pos());
+            input.advance(match token {
+                DeflateToken::Literal(_) => 1,
+                DeflateToken::Reference(t) => t.len(),
+            });
+            return;
+        }
         match token {
             DeflateToken::Literal(_) => {
                 self.state.update_hash(1, input);

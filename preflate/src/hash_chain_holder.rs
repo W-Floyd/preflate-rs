@@ -9,14 +9,16 @@ use crate::deflate::deflate_constants::{MAX_MATCH, MIN_LOOKAHEAD, MIN_MATCH};
 use crate::deflate::deflate_token::DeflateTokenReference;
 use crate::estimator::preflate_parameter_estimator::{PreflateStrategy, TokenPredictorParameters};
 use crate::hash_algorithm::{
-    Crc32cHash, HashAlgorithm, LibdeflateHash4Fast, MiniZHash, RandomVectorHash, ZlibNGHash,
-    ZlibRotatingHash, ZlibRotatingHashFixed,
+    Crc32cHash, HashAlgorithm, HashImplementation, LibdeflateHash4, LibdeflateHash4Fast, MiniZHash,
+    RandomVectorHash, ZlibNGHash, ZlibRotatingHash, ZlibRotatingHashFixed,
 };
 use crate::hash_chain::{HashChain, HashChainDefault, HashChainLibflate4, MAX_UPDATE_HASH_BATCH};
+use crate::link_chain::{LinkChain, Links};
 use crate::preflate_error::{ExitCode, Result, err_exit_code};
 use crate::preflate_input::PreflateInput;
 
 use std::cmp;
+use std::sync::Arc;
 
 #[derive(Debug, Copy, Clone)]
 #[allow(dead_code)]
@@ -81,6 +83,58 @@ pub fn new_hash_chain_holder(params: &TokenPredictorParameters) -> Box<dyn HashC
             params,
             HashChainDefault::new(Crc32cHash {}),
         )),
+    }
+}
+
+/// Fills the Links of a chunk's data, prefix included, on the thread that calls it.
+pub(crate) type LinkFiller = Box<dyn FnOnce(&[u8]) + Send>;
+
+fn link_parts<H: HashImplementation + Sync + 'static, const SECONDARY: bool>(
+    params: &TokenPredictorParameters,
+    hash: H,
+    links: &Arc<Links>,
+) -> Option<(Box<dyn HashChainHolder>, LinkFiller)> {
+    let filler = links.clone();
+    Some((
+        Box::new(HashChainHolderImpl::new(
+            params,
+            LinkChain::<H, SECONDARY>::new(links.clone(), hash),
+        )),
+        Box::new(move |data| filler.fill::<H, SECONDARY>(hash, data)),
+    ))
+}
+
+/// A HashChainHolder that walks `links` (see link_chain.rs), and what fills them, for the
+/// same hash as new_hash_chain_holder. Sound only where oracle::position_determined.
+pub(crate) fn new_link_chain_holder(
+    params: &TokenPredictorParameters,
+    links: &Arc<Links>,
+) -> Option<(Box<dyn HashChainHolder>, LinkFiller)> {
+    match params.hash_algorithm {
+        HashAlgorithm::None => None,
+        HashAlgorithm::Zlib {
+            hash_mask: 0x7fff,
+            hash_shift: 5,
+        } => link_parts::<_, false>(params, ZlibRotatingHashFixed::<5, 0x7fff> {}, links),
+        HashAlgorithm::Zlib {
+            hash_mask,
+            hash_shift,
+        } => link_parts::<_, false>(
+            params,
+            ZlibRotatingHash {
+                hash_mask,
+                hash_shift,
+            },
+            links,
+        ),
+        HashAlgorithm::MiniZFast => link_parts::<_, false>(params, MiniZHash {}, links),
+        HashAlgorithm::Libdeflate4 => link_parts::<_, true>(params, LibdeflateHash4 {}, links),
+        HashAlgorithm::Libdeflate4Fast => {
+            link_parts::<_, false>(params, LibdeflateHash4Fast {}, links)
+        }
+        HashAlgorithm::ZlibNG => link_parts::<_, false>(params, ZlibNGHash {}, links),
+        HashAlgorithm::RandomVector => link_parts::<_, false>(params, RandomVectorHash {}, links),
+        HashAlgorithm::Crc32cHash => link_parts::<_, false>(params, Crc32cHash {}, links),
     }
 }
 

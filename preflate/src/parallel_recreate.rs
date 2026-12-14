@@ -27,7 +27,6 @@ use crate::{
         deflate_writer::DeflateWriter,
     },
     estimator::preflate_parameter_estimator::TokenPredictorParameters,
-    hash_chain::MAX_UPDATE_HASH_BATCH,
     oracle,
     preflate_error::{AddContext, ExitCode, PreflateError},
     preflate_input::{PlainText, PreflateInput},
@@ -372,15 +371,7 @@ fn recreate_chunk(
 ) -> Result<ChunkOutput> {
     let mut predictor = TokenPredictor::new(params);
     if !text.prefix().is_empty() {
-        // as RecreateStreamProcessor's carried predictor would have it, see oracle.rs
-        let mut warm = PreflateInput::new_at_prefix(text);
-        predictor.start_at(warm.pos());
-        let mut left = text.prefix().len() as u32;
-        while left > 0 {
-            let n = left.min(MAX_UPDATE_HASH_BATCH);
-            predictor.skip_hash(n, &mut warm);
-            left -= n;
-        }
+        predictor.warm_up_dictionary(text);
     }
 
     let wake = pool.clone();

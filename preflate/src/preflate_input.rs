@@ -133,6 +133,11 @@ impl PlainText {
         &self.data[self.prefix_length as usize..]
     }
 
+    /// the prefix followed by the text
+    pub(crate) fn prefix_and_text(&self) -> &[u8] {
+        &self.data
+    }
+
     pub fn prefix(&self) -> &[u8] {
         &self.data[0..self.prefix_length as usize]
     }

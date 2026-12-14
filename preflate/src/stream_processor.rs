@@ -26,6 +26,8 @@ use crate::{
     estimator::preflate_parameter_estimator::{
         TokenPredictorParameters, estimate_preflate_parameters, estimate_preflate_parameters_with,
     },
+    hash_chain_holder::new_link_chain_holder,
+    link_chain::{Links, Publisher},
     preflate_error::{AddContext, ExitCode, PreflateError},
     preflate_input::{PlainText, PreflateInput},
     statistical_codec::{CodecCorrection, PredictionDecoder, PredictionEncoder},
@@ -916,7 +918,12 @@ impl RecreateStreamProcessor {
             let mut cabac_decoder =
                 PredictionDecoderCabac::new(VP8Reader::new(Cursor::new(corrections))?)?;
 
-            predictor.add_missing_previous_hash(&input);
+            if crate::oracle::position_determined(predictor.params()) {
+                // recreate_blocks_parallel may have walked links instead of keeping the chain
+                predictor.warm_up_dictionary(&self.plain_text);
+            } else {
+                predictor.add_missing_previous_hash(&input);
+            }
 
             let blocks = recreate_blocks_parallel(
                 predictor,
@@ -1358,7 +1365,7 @@ fn oracle_workers(parallel: bool) -> usize {
 }
 
 /// recreate_blocks, with predictions speculated on worker threads where that is sound
-/// (see oracle.rs).
+/// (see oracle.rs) and blocks encoded on another thread while the next are decoded.
 fn recreate_blocks_parallel<D: PredictionDecoder>(
     predictor: &mut TokenPredictor,
     decoder: &mut D,
@@ -1370,11 +1377,78 @@ fn recreate_blocks_parallel<D: PredictionDecoder>(
     let params = *predictor.params();
     std::thread::scope(|s| {
         let (oracle, _stop) = crate::oracle::start(s, &params, plain_text, oracle_workers).unzip();
+        // where speculation is sound, so are links, and they take hashing off this thread
+        let links = oracle.as_ref().and_then(|_| {
+            let links = Links::new(PreflateInput::new_at_prefix(plain_text).pos());
+            let (holder, filler) = new_link_chain_holder(&params, &links)?;
+            s.spawn(move || filler(plain_text.prefix_and_text()));
+            let publisher = Some(Publisher::new(&links));
+            Some((predictor.replace_chain(holder, publisher), StopLinks(links)))
+        });
         predictor.set_oracle(oracle);
-        let blocks = recreate_blocks(predictor, decoder, deflate_writer, input);
+        let blocks = if oracle_workers > 0 {
+            recreate_blocks_pipelined(s, predictor, decoder, deflate_writer, input)
+        } else {
+            recreate_blocks(predictor, decoder, deflate_writer, input)
+        };
         predictor.set_oracle(None);
+        if let Some((chain, _)) = links {
+            // stale: a following chunk warms up a chain of its own
+            predictor.replace_chain(chain, None);
+        }
         blocks
     })
+}
+
+/// Stops filling links when dropped, so that the filler's scope can end if decoding fails.
+struct StopLinks(Arc<Links>);
+
+impl Drop for StopLinks {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// recreate_blocks with each block encoded on a thread in `scope` while the next is decoded.
+fn recreate_blocks_pipelined<'scope, D: PredictionDecoder>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    predictor: &mut TokenPredictor,
+    decoder: &mut D,
+    deflate_writer: &'scope mut DeflateWriter,
+    input: &mut PreflateInput,
+) -> Result<Vec<DeflateTokenBlock>> {
+    let (tx, rx) = mpsc::channel::<DeflateTokenBlock>();
+    let failed = Arc::new(AtomicBool::new(false));
+    let encoder_failed = failed.clone();
+    let encoder = scope.spawn(move || {
+        let mut blocks = Vec::new();
+        for block in rx {
+            if let Err(e) = deflate_writer.encode_block(&block) {
+                encoder_failed.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+            blocks.push(block);
+        }
+        Ok(blocks)
+    });
+    let decoded = recreate_blocks_with(predictor, decoder, input, |block| {
+        if failed.load(Ordering::Relaxed) {
+            return Err(PreflateError::new(
+                ExitCode::InvalidPredictionData,
+                "block encoding failed",
+            ));
+        }
+        let _ = tx.send(block);
+        Ok(())
+    });
+    drop(tx);
+    let encoded = encoder
+        .join()
+        .unwrap_or_else(|p| std::panic::resume_unwind(p));
+    // a block fails to encode only after it decoded, so before any later decoding error
+    let blocks = encoded?;
+    decoded?;
+    Ok(blocks)
 }
 
 pub(crate) fn recreate_blocks<D: PredictionDecoder>(
@@ -1384,18 +1458,32 @@ pub(crate) fn recreate_blocks<D: PredictionDecoder>(
     input: &mut PreflateInput,
 ) -> Result<Vec<DeflateTokenBlock>> {
     let mut output_blocks = Vec::new();
+    recreate_blocks_with(token_predictor, decoder, input, |block| {
+        deflate_writer.encode_block(&block)?;
+        output_blocks.push(block);
+        Ok(())
+    })?;
+    Ok(output_blocks)
+}
+
+/// Decodes the chunk's blocks, passing each to `emit`.
+fn recreate_blocks_with<D: PredictionDecoder>(
+    token_predictor: &mut TokenPredictor,
+    decoder: &mut D,
+    input: &mut PreflateInput,
+    mut emit: impl FnMut(DeflateTokenBlock) -> Result<()>,
+) -> Result<()> {
+    let mut count = 0;
     loop {
-        if output_blocks.len() == MAX_BLOCKS_PER_CHUNK {
+        if count == MAX_BLOCKS_PER_CHUNK {
             return Err(PreflateError::new(
                 ExitCode::InvalidPredictionData,
                 "Block count exceeds per-chunk limit",
             ));
         }
         let block = token_predictor.recreate_block(decoder, input)?;
-
-        deflate_writer.encode_block(&block)?;
-
-        output_blocks.push(block);
+        emit(block)?;
+        count += 1;
 
         // end of stream normally is the last block
         let last =
@@ -1411,7 +1499,7 @@ pub(crate) fn recreate_blocks<D: PredictionDecoder>(
             break;
         }
     }
-    Ok(output_blocks)
+    Ok(())
 }
 
 /// decompresses a deflate stream and returns the plaintext and cabac_encoded data that can be used to reconstruct it

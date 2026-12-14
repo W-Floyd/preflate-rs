@@ -28,6 +28,7 @@ mod estimator;
 mod hash_algorithm;
 mod hash_chain;
 mod hash_chain_holder;
+mod link_chain;
 mod oracle;
 mod parallel_recreate;
 

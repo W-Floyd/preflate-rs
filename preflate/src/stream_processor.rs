@@ -192,6 +192,72 @@ impl PreflateStreamProcessor {
         self.parser.is_done()
     }
 
+    /// The parameters the first chunk estimated, which every later chunk is predicted with.
+    pub fn parameters(&self) -> Option<TokenPredictorParameters> {
+        self.predictor.as_ref().map(|p| *p.params())
+    }
+
+    /// How far into the byte after the last chunk's compressed data the stream has been
+    /// read: the next chunk starts with that byte, and resume takes this as skip_bits.
+    pub fn next_skip_bits(&self) -> u32 {
+        match self.parser.carried_bits() {
+            0 => 0,
+            n => 8 - n,
+        }
+    }
+
+    /// Resumes analysis of a stream at a block boundary, so that chunks can be analyzed
+    /// apart: `dictionary` is the plain text before the boundary (its last 32 KiB matter),
+    /// which is `position` bytes into the stream's plain text, and the data given next starts
+    /// with the byte holding the boundary, `skip_bits` into it. `params` are the first
+    /// chunk's (parameters). Give `warm` the blocks before the next chunk first: they fill
+    /// the predictor as analyzing the stream from its start would have.
+    pub fn resume(
+        config: &PreflateConfig,
+        params: TokenPredictorParameters,
+        dictionary: &[u8],
+        position: u64,
+        skip_bits: u32,
+    ) -> Self {
+        let mut p = Self::new(config);
+        p.parser = DeflateParser::resume(config.plain_text_limit, dictionary, position, skip_bits);
+        p.predictor = Some(TokenPredictor::new(&params));
+        p
+    }
+
+    /// Parses the blocks of compressed_data, which must end with the byte holding the
+    /// boundary the next chunk begins at (no whole block fits in its few bits), and fills a
+    /// fresh predictor's hash chain from their tokens as warm_up does a segment's. Unless
+    /// they start the stream, they must inflate to at least WARM_UP_BYTES: the window and the
+    /// matches that reach into it. Returns the bytes taken; the chunk starts there,
+    /// next_skip_bits into the byte.
+    pub fn warm(&mut self, compressed_data: &[u8]) -> Result<usize> {
+        let limit = self.parser.set_plain_text_limit(usize::MAX);
+        let contents = self.parser.parse_with_effort(compressed_data, &mut None);
+        self.parser.set_plain_text_limit(limit);
+        let contents = contents?;
+        let plain_text = self.parser.plain_text();
+        let mut input = PreflateInput::new(plain_text);
+        let start = input.pos();
+        let end = start + plain_text.len() as u64;
+        if start > 0 && end - start < u64::from(WARM_UP_BYTES) {
+            return Err(PreflateError::new(
+                ExitCode::InvalidParameter,
+                "warm-up shorter than the window",
+            ));
+        }
+        let mut predictor = TokenPredictor::new(self.predictor.as_ref().unwrap().params());
+        warm_up(
+            &mut predictor,
+            &contents.blocks,
+            end.saturating_sub(u64::from(WARM_UP_BYTES)),
+            &mut input,
+        );
+        self.predictor = Some(predictor);
+        self.parser.shrink_to_dictionary();
+        Ok(contents.compressed_size)
+    }
+
     pub fn plain_text(&self) -> &PlainText {
         &self.parser.plain_text()
     }
@@ -2059,6 +2125,98 @@ pub fn analyze_compressed_data_verify_incremental(compressed_data: &[u8], config
     }
 
     assert_eq_array(compressed_data, &recompressed);
+}
+
+/// Every chunk of a stream analyzed in chunks gets the same corrections when analysis
+/// resumes at an earlier chunk at least WARM_UP_BYTES back, warmed with the blocks between,
+/// as from the start: what lets a stream's chunks be analyzed apart, given where each begins
+/// and what precedes it.
+#[test]
+fn verify_resume_matches_sequential() {
+    use crate::utils::read_file;
+
+    struct Chunk {
+        byte: usize,
+        skip: u32,
+        plain: u64,
+        corrections: Vec<u8>,
+    }
+    let names = (0..=9)
+        .map(|l| format!("compressed_zlib_level{l}.deflate"))
+        .chain((0..=9).map(|l| format!("compressed_libdeflate_level{l}.deflate")))
+        .chain((0..=9).map(|l| format!("compressed_flate2_level{l}.deflate")))
+        .chain((1..=4).map(|l| format!("compressed_zlibng_level{l}.deflate")))
+        .chain(["compressed_minizoxide_level1.deflate".to_string()]);
+    let mut resumed = 0;
+    for name in names {
+        let v = read_file(&name);
+        let config = PreflateConfig {
+            plain_text_limit: 64 << 10,
+            verify_compression: false,
+            ..PreflateConfig::default()
+        };
+        let mut seq = PreflateStreamProcessor::new(&config);
+        let mut chunks = Vec::new();
+        let mut plain = Vec::new();
+        let (mut byte, mut skip) = (0, 0);
+        let mut chunkable = true;
+        loop {
+            let start = plain.len() as u64;
+            let r = match seq.decompress(&v[byte..]) {
+                Ok(r) => r,
+                // a block of more plain text than a chunk: not analyzed in chunks at all
+                Err(e) if e.exit_code() == ExitCode::PlainTextLimit => {
+                    chunkable = false;
+                    break;
+                }
+                Err(e) => panic!("{name}: {e:?}"),
+            };
+            plain.extend_from_slice(seq.plain_text().text());
+            chunks.push(Chunk {
+                byte,
+                skip,
+                plain: start,
+                corrections: r.corrections,
+            });
+            byte += r.compressed_size;
+            skip = seq.next_skip_bits();
+            if seq.is_done() {
+                break;
+            }
+            seq.shrink_to_dictionary();
+        }
+        if !chunkable {
+            continue;
+        }
+        let params = seq.parameters().unwrap();
+        for k in 2..chunks.len() {
+            // the lead-in: from the last chunk start at least WARM_UP_BYTES before, to this one
+            let j = (0..k)
+                .rev()
+                .find(|&j| chunks[k].plain - chunks[j].plain >= u64::from(WARM_UP_BYTES))
+                .unwrap_or(0);
+            let lead = &chunks[j];
+            let dict = &plain[lead.plain.saturating_sub(32768) as usize..lead.plain as usize];
+            let mut r =
+                PreflateStreamProcessor::resume(&config, params, dict, lead.plain, lead.skip);
+            let end = chunks[k].byte + usize::from(chunks[k].skip > 0);
+            let n = r.warm(&v[lead.byte..end]).unwrap();
+            assert_eq!(
+                (lead.byte + n, r.next_skip_bits()),
+                (chunks[k].byte, chunks[k].skip),
+                "{name}: warm-up ends where chunk {k} begins"
+            );
+            let got = r.decompress(&v[chunks[k].byte..]).unwrap();
+            assert!(
+                got.corrections == chunks[k].corrections,
+                "{name}: chunk {k} of {}",
+                chunks.len()
+            );
+            resumed += 1;
+        }
+    }
+    assert!(resumed >= 90, "only {resumed} chunks resumed");
+    eprintln!("{resumed} chunks resumed");
 }
 
 #[test]

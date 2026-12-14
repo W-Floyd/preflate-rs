@@ -60,6 +60,39 @@ impl DeflateParser {
         }
     }
 
+    /// A parser at a block boundary mid-stream, `position` bytes of plain text in, after
+    /// `dictionary`: the data it is given next starts with the byte holding the boundary,
+    /// `skip_bits` (0-7) into it, as a chunk that ended there leaves the next to begin.
+    pub fn resume(
+        plain_text_limit: usize,
+        dictionary: &[u8],
+        position: u64,
+        skip_bits: u32,
+    ) -> Self {
+        let mut bit_reader = BitReader::new();
+        if skip_bits > 0 {
+            // parse_blocks drops the bits carried and reads skip_bits of the byte again
+            bit_reader.bits_left = 8 - (skip_bits & 7);
+        }
+        Self {
+            state: DeflateParserState::StartBlock,
+            bit_reader,
+            plain_text: PlainText::with_prefix(dictionary, &[], position),
+            plain_text_limit,
+        }
+    }
+
+    /// Bits of the byte after the last chunk's compressed_size that the next chunk starts
+    /// with, already read: 8 less them is the next chunk's skip_bits.
+    /// Sets how much plain text the parser may hold, returning the old limit.
+    pub fn set_plain_text_limit(&mut self, limit: usize) -> usize {
+        std::mem::replace(&mut self.plain_text_limit, limit)
+    }
+
+    pub fn carried_bits(&self) -> u32 {
+        self.bit_reader.bits_left & 7
+    }
+
     pub fn is_done(&self) -> bool {
         self.state == DeflateParserState::Done
     }

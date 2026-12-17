@@ -69,6 +69,10 @@ pub enum ExitCode {
     /// More than 2 GiB of plain text held at once, as one chunk or a whole stream analyzed
     /// without shrink_to_dictionary. Unlike PlainTextLimit, not configurable.
     PlainTextWindowLimit = 31,
+
+    /// Recreation cannot start mid-stream: the stream's hash chain depends on how the text
+    /// before was split into tokens. Recreate it from its start instead.
+    NotResumable = 32,
 }
 
 impl Display for ExitCode {

@@ -962,7 +962,7 @@ impl RecreateStreamProcessor {
     /// A recreator at a block boundary a resumed analysis was warmed to: `predictor` warmed
     /// as its was, `dictionary` the plain text before, ending at `position`, and the first
     /// `skip_bits` bits of the byte holding the boundary, the block before's end, pending.
-    fn resumed(
+    pub(crate) fn resumed(
         config: PreflateConfig,
         predictor: TokenPredictor,
         dictionary: &[u8],
@@ -2271,6 +2271,132 @@ fn verify_resume_matches_sequential() {
     }
     assert!(resumed >= 90, "only {resumed} chunks resumed");
     eprintln!("{resumed} chunks resumed");
+}
+
+/// Recreation resumed at any chunk of a position-determined stream, given the stream's first
+/// record, the 32 KiB before the chunk and the bits of the byte it starts in, gives exactly
+/// the stream's bytes from that byte on: through the end, or up to the byte the next chunk
+/// starts in, whose low bits a later range would take from the index. Other streams refuse.
+#[test]
+fn verify_resumed_recreation_matches_sequential() {
+    use crate::ParallelRecreateStreamProcessor;
+    use crate::utils::read_file;
+
+    struct Chunk {
+        byte: usize,
+        skip: u32,
+        plain: std::ops::Range<usize>,
+        corrections: Vec<u8>,
+    }
+    let mut files: Vec<_> =
+        std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../samples"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".deflate"))
+            .collect();
+    files.sort();
+    let (mut resumed, mut unaligned, mut shared_end, mut refused) = (0, 0, 0, 0);
+    for name in files {
+        let v = read_file(&name);
+        // the parameters come from the first chunk, so its size decides which streams are
+        // position-determined
+        for limit in [1usize << 20, 256 << 10, 64 << 10, 16 << 10] {
+            let mut config = PreflateConfig {
+                plain_text_limit: limit,
+                verify_compression: false,
+                ..PreflateConfig::default()
+            };
+            let mut seq = PreflateStreamProcessor::new(&config);
+            let mut chunks = Vec::new();
+            let mut plain = Vec::new();
+            let (mut byte, mut skip) = (0, 0);
+            let complete = loop {
+                let Ok(r) = seq.decompress(&v[byte..]) else {
+                    break false;
+                };
+                let start = plain.len();
+                plain.extend_from_slice(seq.plain_text().text());
+                chunks.push(Chunk {
+                    byte,
+                    skip,
+                    plain: start..plain.len(),
+                    corrections: r.corrections,
+                });
+                byte += r.compressed_size;
+                skip = seq.next_skip_bits();
+                if seq.is_done() {
+                    break true;
+                }
+                seq.shrink_to_dictionary();
+            };
+            if !complete {
+                continue;
+            }
+            let end = byte;
+            // a block takes at least 10 bits, so no byte holds two chunk starts
+            assert!(chunks.windows(2).all(|w| w[0].byte < w[1].byte), "{name}");
+            let pd = crate::oracle::position_determined(&seq.parameters().unwrap());
+            // one chunk size suffices for the single-threaded path
+            for parallel in [true, false] {
+                if !parallel && limit != 256 << 10 {
+                    continue;
+                }
+                config.parallel = parallel;
+                let n = chunks.len();
+                for k in 0..n {
+                    let c = &chunks[k];
+                    let ps = c.plain.start;
+                    let resume = |lead: usize| {
+                        ParallelRecreateStreamProcessor::resume(
+                            config,
+                            2,
+                            &chunks[0].corrections,
+                            &plain[ps - lead..ps],
+                            ps as u64,
+                            v[c.byte],
+                            c.skip,
+                        )
+                    };
+                    if k > 0 && !pd {
+                        let e = resume(ps.min(32768)).err().unwrap();
+                        assert_eq!(e.exit_code(), ExitCode::NotResumable, "{name}");
+                        refused += 1;
+                        continue;
+                    }
+                    if k > 0 {
+                        let e = resume(ps.min(32768) - 1).err().unwrap();
+                        assert_eq!(e.exit_code(), ExitCode::InvalidParameter, "{name}");
+                    }
+                    let mut lasts = vec![k, (k + 1).min(n - 1), n - 1];
+                    lasts.dedup();
+                    for (i, &m) in lasts.iter().enumerate() {
+                        // the whole text before, as a longer lead-in would give, once
+                        let lead = if i == 0 { ps } else { ps.min(32768) };
+                        let mut r = resume(lead).unwrap();
+                        let mut out = Vec::new();
+                        for c in &chunks[k..=m] {
+                            out.extend(r.feed(&plain[c.plain.clone()], &c.corrections).unwrap());
+                        }
+                        out.extend(r.finish().unwrap());
+                        let stop = chunks.get(m + 1).map_or(end, |c| c.byte);
+                        assert!(
+                            out[..] == v[c.byte..stop],
+                            "{name} limit {limit} parallel {parallel}: chunks {k}..={m} of {n}"
+                        );
+                        if k > 0 {
+                            resumed += 1;
+                            unaligned += usize::from(c.skip != 0);
+                        }
+                        shared_end += usize::from(chunks.get(m + 1).is_some_and(|c| c.skip != 0));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{resumed} resumed, {unaligned} unaligned, {shared_end} ending on a shared byte, {refused} refused"
+    );
+    assert!(resumed >= 80 && unaligned >= 25 && shared_end >= 50 && refused >= 100);
 }
 
 #[test]

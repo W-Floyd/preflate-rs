@@ -195,6 +195,73 @@ impl ParallelRecreateStreamProcessor {
         }
     }
 
+    /// A recreator for a stream from the chunk starting `position` bytes into its plain text,
+    /// fed that chunk and those after as `new`'s would be, without the chunks before.
+    /// `first_corrections` is the stream's first chunk's record, for the parameters.
+    /// `lead_in` is the plain text just before the chunk: at least its last 32 KiB, or all of
+    /// it when shorter. The chunk's output starts with the byte holding its first bit,
+    /// `boundary_byte`, whose low `skip_bits` bits end the chunk before.
+    ///
+    /// Fails with NotResumable unless oracle::position_determined: only then is the hash
+    /// chain a function of the plain text, rebuilt from the lead-in as each chunk's is when
+    /// recreating from the start. At `position` 0 this is `new`.
+    pub fn resume(
+        config: PreflateConfig,
+        max_in_flight: usize,
+        first_corrections: &[u8],
+        lead_in: &[u8],
+        position: u64,
+        boundary_byte: u8,
+        skip_bits: u32,
+    ) -> Result<Self> {
+        if skip_bits > 7 || (position == 0 && skip_bits != 0) {
+            return Err(PreflateError::new(
+                ExitCode::InvalidParameter,
+                "skip_bits out of range",
+            ));
+        }
+        if lead_in.len() as u64 > position
+            || (lead_in.len() as u64) < position.min(DICTIONARY as u64)
+        {
+            return Err(PreflateError::new(
+                ExitCode::InvalidParameter,
+                "lead-in shorter than the dictionary, or longer than the text before",
+            ));
+        }
+        let params = read_first(&config, first_corrections)?.parameters;
+        let mut r = Self::new(config, max_in_flight);
+        if position == 0 {
+            return Ok(r);
+        }
+        if !oracle::position_determined(&params) {
+            return Err(PreflateError::new(
+                ExitCode::NotResumable,
+                "hash chain depends on the tokens before",
+            ));
+        }
+        let dictionary = &lead_in[lead_in.len().saturating_sub(DICTIONARY)..];
+        if config.parallel {
+            r.mode = Mode::Parallel(params);
+            r.pool = Some(Pool::new(r.threads));
+            r.dictionary = dictionary.to_vec();
+            r.pos = position;
+            if skip_bits > 0 {
+                r.writer
+                    .append_bits(&[], u64::from(boundary_byte), skip_bits);
+            }
+        } else {
+            r.mode = Mode::Sequential(Box::new(RecreateStreamProcessor::resumed(
+                config,
+                TokenPredictor::new(&params),
+                dictionary,
+                position,
+                boundary_byte,
+                skip_bits,
+            )));
+        }
+        Ok(r)
+    }
+
     /// Takes the next chunk and returns the output of the chunks done so far, in order.
     pub fn feed(&mut self, plain_text: &[u8], corrections: &[u8]) -> Result<Vec<u8>> {
         if self.failed {
@@ -243,19 +310,7 @@ impl ParallelRecreateStreamProcessor {
 
         let first;
         if let Mode::Start = self.mode {
-            let r = ReconstructionData::read(corrections)?;
-            if r.corrections.len() > self.config.correction_limit {
-                return Err(PreflateError::new(
-                    ExitCode::InvalidPredictionData,
-                    "Decoded correction size limit exceeded",
-                ));
-            }
-            if r.parameters.max_chain > self.config.max_chain_length {
-                return Err(PreflateError::new(
-                    ExitCode::InvalidPredictionData,
-                    "Reconstruction chain depth limit exceeded",
-                ));
-            }
+            let r = read_first(&self.config, corrections)?;
             if !oracle::position_determined(&r.parameters) || !self.config.parallel {
                 self.mode =
                     Mode::Sequential(Box::new(RecreateStreamProcessor::with_config(self.config)));
@@ -357,6 +412,24 @@ impl ParallelRecreateStreamProcessor {
         }
         Ok(())
     }
+}
+
+/// A stream's first chunk record, within `config`'s limits.
+fn read_first(config: &PreflateConfig, corrections: &[u8]) -> Result<ReconstructionData> {
+    let r = ReconstructionData::read(corrections)?;
+    if r.corrections.len() > config.correction_limit {
+        return Err(PreflateError::new(
+            ExitCode::InvalidPredictionData,
+            "Decoded correction size limit exceeded",
+        ));
+    }
+    if r.parameters.max_chain > config.max_chain_length {
+        return Err(PreflateError::new(
+            ExitCode::InvalidPredictionData,
+            "Reconstruction chain depth limit exceeded",
+        ));
+    }
+    Ok(r)
 }
 
 /// Recreates the chunk `text` holds from its corrections, with a predictor rebuilt from the

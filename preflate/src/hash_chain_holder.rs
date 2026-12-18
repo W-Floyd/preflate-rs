@@ -666,6 +666,265 @@ fn calc_diff(diff: u64) -> u32 {
     return 8;
 }
 
+/// The search as it was before it was tuned, kept to check that every result is unchanged.
+#[cfg(test)]
+mod reference {
+    use super::*;
+
+    pub(super) fn match_token_offset<const OFFSET: u32, H: HashChain>(
+        holder: &HashChainHolderImpl<H>,
+        prev_len: u32,
+        max_depth: u32,
+        input: &PreflateInput,
+    ) -> MatchResult {
+        let start_pos = input.pos() + u64::from(OFFSET);
+        let max_len = (input.total_length() - start_pos).min(u64::from(MAX_MATCH)) as u32;
+        if max_len
+            < std::cmp::max(
+                prev_len + 1,
+                std::cmp::max(H::min_lookup_bytes() as u32, MIN_MATCH),
+            )
+        {
+            return MatchResult::NoInput;
+        }
+
+        let hist_to_start = input.bytes_before() + OFFSET;
+        let max_dist_to_start = hist_to_start
+            - if holder.params.matches_to_start_detected {
+                0
+            } else {
+                1
+            };
+
+        let cur_max_dist_hop0;
+        let cur_max_dist_hop1_plus;
+        if holder.params.very_far_matches_detected {
+            cur_max_dist_hop0 = cmp::min(max_dist_to_start, holder.window_bytes);
+            cur_max_dist_hop1_plus = cur_max_dist_hop0;
+        } else {
+            match holder.params.strategy {
+                PreflateStrategy::HuffOnly | PreflateStrategy::Store => {
+                    return MatchResult::NoMoreMatchesFound;
+                }
+                PreflateStrategy::RleOnly => {
+                    cur_max_dist_hop0 = 1;
+                    cur_max_dist_hop1_plus = 1;
+                }
+                _ => {
+                    let max_dist: u32 = holder.window_bytes - MIN_LOOKAHEAD + 1;
+                    cur_max_dist_hop0 = cmp::min(max_dist_to_start, max_dist);
+                    cur_max_dist_hop1_plus = cmp::min(max_dist_to_start, max_dist - 1);
+                }
+            }
+        }
+
+        let nice_length = std::cmp::min(holder.params.nice_length, max_len);
+
+        let best_len = prev_len.max(1);
+
+        let iter = holder.hash.iterate::<OFFSET>(input);
+
+        match_less3::<OFFSET>(
+            input,
+            max_len,
+            cur_max_dist_hop0,
+            cur_max_dist_hop1_plus,
+            nice_length,
+            max_depth,
+            best_len,
+            iter,
+        )
+    }
+
+    /// searches for a match that is at least 3 bytes long
+    #[inline]
+    fn match_less3<const OFFSET: u32>(
+        input: &PreflateInput<'_>,
+        max_len: u32,
+        cur_max_dist_hop0: u32,
+        cur_max_dist_hop1_plus: u32,
+        nice_length: u32,
+        mut max_chain: u32,
+        best_len: u32,
+        mut iter: impl Iterator<Item = u32>,
+    ) -> MatchResult {
+        if max_chain == 0 {
+            return MatchResult::NoMoreMatchesFound;
+        }
+
+        let input_chars = input.cur_chars(OFFSET as i32);
+
+        // look at last two characters of best length so far
+        let c0 = read_u16_le(input_chars, (best_len - 1) as usize);
+
+        let mut best = MatchResult::NoMoreMatchesFound;
+        let mut max_dist = cur_max_dist_hop0;
+
+        while let Some(dist) = iter.next() {
+            if dist > max_dist {
+                break;
+            }
+
+            max_dist = cur_max_dist_hop1_plus;
+
+            let match_start = input.cur_chars(OFFSET as i32 - dist as i32);
+
+            if read_u16_le(match_start, (best_len - 1) as usize) == c0 {
+                let match_length = prefix_compare(match_start, input_chars, max_len);
+
+                if match_length >= 3 && match_length > best_len {
+                    best = MatchResult::Success(DeflateTokenReference::new(match_length, dist));
+
+                    if match_length >= nice_length || match_length == max_len {
+                        break;
+                    }
+
+                    max_chain -= 1;
+                    if max_chain == 0 {
+                        break;
+                    }
+
+                    match_4::<OFFSET>(
+                        input,
+                        max_len,
+                        max_dist,
+                        nice_length,
+                        max_chain,
+                        match_length,
+                        iter,
+                        &mut best,
+                    );
+                    return best;
+                }
+            }
+
+            max_chain -= 1;
+
+            if max_chain == 0 {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Once we know that we have a least a 3 byte match, we can be faster by comparing 4 bytes at a time
+    #[inline]
+    fn match_4<const OFFSET: u32>(
+        input: &PreflateInput<'_>,
+        max_len: u32,
+        max_dist: u32,
+        nice_length: u32,
+        mut max_chain: u32,
+        mut best_len: u32,
+        mut iter: impl Iterator<Item = u32>,
+        best: &mut MatchResult,
+    ) {
+        let input_chars = input.cur_chars(OFFSET as i32);
+
+        // look at last 3 characters of best length so far + 1 because we want to improve the match
+        let mut c0 = read_u32_le(input_chars, (best_len - 3) as usize);
+
+        while let Some(dist) = iter.next() {
+            if dist > max_dist {
+                break;
+            }
+
+            let match_start = input.cur_chars(OFFSET as i32 - dist as i32);
+
+            if read_u32_le(match_start, (best_len - 3) as usize) == c0 {
+                let match_length = prefix_compare(match_start, input_chars, max_len);
+
+                if match_length > best_len {
+                    *best = MatchResult::Success(DeflateTokenReference::new(match_length, dist));
+
+                    if match_length >= nice_length || match_length == max_len {
+                        break;
+                    }
+
+                    best_len = match_length;
+
+                    c0 = read_u32_le(input_chars, (best_len - 3) as usize);
+                }
+            }
+
+            max_chain -= 1;
+
+            if max_chain == 0 {
+                break;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn prefix_compare(s1: &[u8], s2: &[u8], max_len: u32) -> u32 {
+        if max_len == 258 {
+            prefix_compare_fast(s1, s2)
+        } else {
+            prefix_cmp_odd_size(max_len, s1, s2)
+        }
+    }
+
+    #[inline(always)]
+    fn prefix_compare_fast(s1: &[u8], s2: &[u8]) -> u32 {
+        assert!(s1.len() >= 258 && s2.len() >= 258);
+        for i in 0..32 {
+            let c = comp_8_bytes(
+                &s1[(i * 8) as usize..(i * 8 + 8) as usize],
+                &s2[(i * 8) as usize..(i * 8 + 8) as usize],
+            );
+            if c != 0 {
+                return calc_diff(c) + (i * 8);
+            }
+        }
+        if s1[256] != s2[256] {
+            return 256;
+        }
+        if s1[257] != s2[257] {
+            return 257;
+        }
+        return 258;
+    }
+
+    #[inline(never)]
+    fn prefix_cmp_odd_size(max_len: u32, s1: &[u8], s2: &[u8]) -> u32 {
+        assert!(
+            max_len >= 3 && s1.len() >= max_len as usize && s2.len() >= max_len as usize,
+            "maxlen:{}, s1:{}, s2:{}",
+            max_len,
+            s1.len(),
+            s2.len()
+        );
+
+        if read_u16_le(s1, 0) != read_u16_le(s2, 0) {
+            return 0;
+        }
+
+        let mut match_len = 2;
+        // Initialize with the length of the fixed prefix
+        for i in 2..max_len {
+            if s1[i as usize] != s2[i as usize] {
+                break;
+            }
+            match_len = i + 1;
+        }
+
+        match_len
+    }
+
+    fn comp_8_bytes(s1: &[u8], s2: &[u8]) -> u64 {
+        let a = u64::from_le_bytes(s1[0..8].try_into().unwrap());
+        let b = u64::from_le_bytes(s2[0..8].try_into().unwrap());
+        a ^ b
+    }
+
+    fn calc_diff(diff: u64) -> u32 {
+        if diff != 0 {
+            return diff.trailing_zeros() / 8;
+        }
+        return 8;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +1001,215 @@ mod tests {
             libdeflate.hop_match(3, 1, &input).unwrap_err().exit_code(),
             ExitCode::RecompressFailed
         );
+    }
+
+    /// Every search gives what the untuned search (reference) gives, for each hash chain,
+    /// over text, binary, incompressible and highly repetitive input, along a token path like
+    /// the predictor's, with parameters drawn across window sizes, strategies, the
+    /// far-match flags, nice lengths, depths and add policies.
+    #[test]
+    fn search_matches_reference() {
+        use crate::estimator::add_policy_estimator::DictionaryAddPolicy;
+        use crate::utils::read_file;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+            fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+                v[self.next() as usize % v.len()]
+            }
+        }
+        let mut r = Rng(0x2545f4914f6cdd1d);
+
+        let mut repetitive = Vec::new();
+        while repetitive.len() < 1 << 16 {
+            match r.next() % 5 {
+                0 => repetitive.extend(std::iter::repeat_n(
+                    r.next() as u8,
+                    (r.next() % 600) as usize,
+                )),
+                1 | 2 if repetitive.len() > 8 => {
+                    let d = 1 + r.next() as usize % repetitive.len().min(40000);
+                    for _ in 0..3 + r.next() % 300 {
+                        repetitive.push(repetitive[repetitive.len() - d]);
+                    }
+                }
+                3 => repetitive.extend((0..r.next() % 8).map(|_| b'a' + (r.next() % 3) as u8)),
+                _ => repetitive.push(r.next() as u8),
+            }
+        }
+        let random: Vec<u8> = (0..1 << 14).map(|_| r.next() as u8).collect();
+        let inputs = [
+            read_file("pptxplaintext.bin"),
+            read_file("sample1.bin"),
+            read_file("compressed2.jpg"),
+            random,
+            repetitive,
+        ];
+
+        let (contents, text) =
+            parse_deflate_whole(&read_file("compressed_zlib_level6.deflate")).unwrap();
+        let base = estimate_preflate_parameters(&contents, &text).unwrap();
+        let hashes = [
+            HashAlgorithm::Zlib {
+                hash_mask: 0x7fff,
+                hash_shift: 5,
+            },
+            HashAlgorithm::Zlib {
+                hash_mask: 0x1ff,
+                hash_shift: 3,
+            },
+            HashAlgorithm::MiniZFast,
+            HashAlgorithm::Libdeflate4,
+            HashAlgorithm::Libdeflate4Fast,
+            HashAlgorithm::ZlibNG,
+            HashAlgorithm::RandomVector,
+            HashAlgorithm::Crc32cHash,
+        ];
+        let mut searches = 0;
+        for case in 0..96 {
+            let mut params = base;
+            params.hash_algorithm = hashes[case % hashes.len()];
+            params.window_bits = r.pick(&[9, 10, 12, 15]);
+            params.strategy = r.pick(&[
+                PreflateStrategy::Default,
+                PreflateStrategy::Default,
+                PreflateStrategy::RleOnly,
+            ]);
+            params.very_far_matches_detected = r.next() % 2 == 0;
+            params.matches_to_start_detected = r.next() % 2 == 0;
+            params.nice_length = r.pick(&[3, 8, 32, 128, 258]);
+            params.max_chain = r.pick(&[1, 4, 32, 128, 4096]);
+            params.add_policy = r.pick(&[
+                DictionaryAddPolicy::AddAll,
+                DictionaryAddPolicy::AddFirst(4),
+                DictionaryAddPolicy::AddFirstAndLast(16),
+            ]);
+            let input = &inputs[case % inputs.len()];
+            let start = r.next() as usize % (input.len() - (12 << 10));
+            let text = &input[start..start + (12 << 10)];
+            searches += match params.hash_algorithm {
+                HashAlgorithm::Zlib {
+                    hash_mask: 0x7fff,
+                    hash_shift: 5,
+                } => compare(
+                    &params,
+                    HashChainDefault::new(ZlibRotatingHashFixed::<5, 0x7fff> {}),
+                    text,
+                    &mut r,
+                ),
+                HashAlgorithm::Zlib {
+                    hash_mask,
+                    hash_shift,
+                } => compare(
+                    &params,
+                    HashChainDefault::new(ZlibRotatingHash {
+                        hash_mask,
+                        hash_shift,
+                    }),
+                    text,
+                    &mut r,
+                ),
+                HashAlgorithm::MiniZFast => {
+                    compare(&params, HashChainDefault::new(MiniZHash {}), text, &mut r)
+                }
+                HashAlgorithm::Libdeflate4 => {
+                    compare(&params, HashChainLibflate4::new(), text, &mut r)
+                }
+                HashAlgorithm::Libdeflate4Fast => compare(
+                    &params,
+                    HashChainDefault::new(LibdeflateHash4Fast {}),
+                    text,
+                    &mut r,
+                ),
+                HashAlgorithm::ZlibNG => {
+                    compare(&params, HashChainDefault::new(ZlibNGHash {}), text, &mut r)
+                }
+                HashAlgorithm::RandomVector => compare(
+                    &params,
+                    HashChainDefault::new(RandomVectorHash {}),
+                    text,
+                    &mut r,
+                ),
+                HashAlgorithm::Crc32cHash => {
+                    compare(&params, HashChainDefault::new(Crc32cHash {}), text, &mut r)
+                }
+                HashAlgorithm::None => unreachable!(),
+            };
+        }
+        assert!(searches > 1_000_000, "{searches}");
+
+        /// Walks `text` a token at a time, comparing searches of several prev_len and depths
+        /// at each byte; returns how many it compared.
+        fn compare<H: HashChain + Send + 'static>(
+            params: &TokenPredictorParameters,
+            chain: H,
+            text: &[u8],
+            r: &mut Rng,
+        ) -> usize {
+            let plain = PlainText::new_with_data(text.to_vec());
+            let mut input = PreflateInput::new(&plain);
+            let mut holder = HashChainHolderImpl::new(params, chain);
+            let mut n = 0;
+            // the predictor never searches the first byte, with nothing before it
+            holder.update_hash(1, &input);
+            input.advance(1);
+            while input.remaining() > 0 {
+                let depths = [
+                    params.max_chain,
+                    params.max_chain >> 2,
+                    0,
+                    1 + (r.next() % 16) as u32,
+                ];
+                let mut step = 1;
+                for (i, &depth) in depths.iter().enumerate() {
+                    let prev_len = if i == 0 { 0 } else { (r.next() % 6) as u32 };
+                    let got = holder.match_token_0(prev_len, depth, &input);
+                    let want =
+                        reference::match_token_offset::<0, H>(&holder, prev_len, depth, &input);
+                    assert_eq!(
+                        format!("{got:?}"),
+                        format!("{want:?}"),
+                        "offset 0 at {}",
+                        input.pos()
+                    );
+                    n += 1;
+                    if i == 0 {
+                        if let MatchResult::Success(m) = got {
+                            step = m.len();
+                        }
+                    }
+                }
+                // as the predictor calls it: after a match of at least MIN_MATCH, 2 bytes past it
+                for prev_len in [3, 4, 7, 20, step.max(3)] {
+                    if input.remaining() < prev_len + 2 {
+                        continue;
+                    }
+                    let depth = depths[(r.next() % 4) as usize];
+                    let got = holder.match_token_1(prev_len, depth, &input);
+                    let want =
+                        reference::match_token_offset::<1, H>(&holder, prev_len, depth, &input);
+                    assert_eq!(
+                        format!("{got:?}"),
+                        format!("{want:?}"),
+                        "offset 1 at {}",
+                        input.pos()
+                    );
+                    n += 1;
+                }
+                // literals sometimes even after a match, so lazy and literal paths both occur
+                if r.next() % 4 == 0 {
+                    step = 1;
+                }
+                holder.update_hash(step, &input);
+                input.advance(step);
+            }
+            n
+        }
     }
 }

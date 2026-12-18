@@ -230,6 +230,17 @@ impl<'a> PreflateInput<'a> {
         PreflateInput { data: v, pos: 0 }
     }
 
+    /// The text from `before` bytes back to `after` bytes on, and where the current byte is
+    /// in it.
+    #[inline(always)]
+    pub(crate) fn window(&self, before: u32, after: u32) -> (&[u8], usize) {
+        let p = self.pos as usize;
+        (
+            &self.data.data[p - before as usize..p + after as usize],
+            before as usize,
+        )
+    }
+
     pub(crate) fn available_history(&self) -> u32 {
         self.pos as u32
     }

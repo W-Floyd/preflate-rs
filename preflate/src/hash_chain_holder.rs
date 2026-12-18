@@ -494,10 +494,19 @@ fn match_less3<const OFFSET: u32>(
         return MatchResult::NoMoreMatchesFound;
     }
 
-    let input_chars = input.cur_chars(OFFSET as i32);
+    // every candidate starts at most cur_max_dist_hop0 back, within the text, and is read up
+    // to max_len on
+    let (w, at) = input.window(
+        cur_max_dist_hop0
+            .saturating_sub(OFFSET)
+            .min(input.bytes_before()),
+        OFFSET + max_len,
+    );
+    let input_chars = &w[at + OFFSET as usize..];
 
     // look at last two characters of best length so far
     let c0 = read_u16_le(input_chars, (best_len - 1) as usize);
+    let check = (best_len - 1) as usize;
 
     let mut best = MatchResult::NoMoreMatchesFound;
     let mut max_dist = cur_max_dist_hop0;
@@ -509,9 +518,10 @@ fn match_less3<const OFFSET: u32>(
 
         max_dist = cur_max_dist_hop1_plus;
 
-        let match_start = input.cur_chars(OFFSET as i32 - dist as i32);
+        let start = at + OFFSET as usize - dist as usize;
 
-        if read_u16_le(match_start, (best_len - 1) as usize) == c0 {
+        if read_u16_le(w, start + check) == c0 {
+            let match_start = &w[start..];
             let match_length = prefix_compare(match_start, input_chars, max_len);
 
             if match_length >= 3 && match_length > best_len {
@@ -527,7 +537,8 @@ fn match_less3<const OFFSET: u32>(
                 }
 
                 match_4::<OFFSET>(
-                    input,
+                    w,
+                    at + OFFSET as usize,
                     max_len,
                     max_dist,
                     nice_length,
@@ -552,7 +563,8 @@ fn match_less3<const OFFSET: u32>(
 /// Once we know that we have a least a 3 byte match, we can be faster by comparing 4 bytes at a time
 #[inline]
 fn match_4<const OFFSET: u32>(
-    input: &PreflateInput<'_>,
+    w: &[u8],
+    at: usize,
     max_len: u32,
     max_dist: u32,
     nice_length: u32,
@@ -561,19 +573,21 @@ fn match_4<const OFFSET: u32>(
     mut iter: impl Iterator<Item = u32>,
     best: &mut MatchResult,
 ) {
-    let input_chars = input.cur_chars(OFFSET as i32);
+    let input_chars = &w[at..];
 
     // look at last 3 characters of best length so far + 1 because we want to improve the match
-    let mut c0 = read_u32_le(input_chars, (best_len - 3) as usize);
+    let mut check = (best_len - 3) as usize;
+    let mut c0 = read_u32_le(input_chars, check);
 
     while let Some(dist) = iter.next() {
         if dist > max_dist {
             break;
         }
 
-        let match_start = input.cur_chars(OFFSET as i32 - dist as i32);
+        let start = at - dist as usize;
 
-        if read_u32_le(match_start, (best_len - 3) as usize) == c0 {
+        if read_u32_le(w, start + check) == c0 {
+            let match_start = &w[start..];
             let match_length = prefix_compare(match_start, input_chars, max_len);
 
             if match_length > best_len {
@@ -585,7 +599,8 @@ fn match_4<const OFFSET: u32>(
 
                 best_len = match_length;
 
-                c0 = read_u32_le(input_chars, (best_len - 3) as usize);
+                check = (best_len - 3) as usize;
+                c0 = read_u32_le(input_chars, check);
             }
         }
 

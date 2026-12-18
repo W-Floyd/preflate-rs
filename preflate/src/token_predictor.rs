@@ -26,6 +26,7 @@ use crate::{
     preflate_error::{AddContext, ExitCode, PreflateError, Result, err_exit_code},
     preflate_input::{PlainText, PreflateInput},
     statistical_codec::{CodecCorrection, PredictionDecoder, PredictionEncoder},
+    stream_processor::WARM_UP_BYTES,
     tree_predictor::{predict_tree_for_block, recreate_tree_for_block},
 };
 
@@ -46,6 +47,8 @@ pub struct TokenPredictor {
     publisher: Option<Publisher>,
     /// whether any reference so far was encoded with `DIST_ESCAPE`
     escaped: bool,
+    /// stored bytes just before the input not yet hashed (see flush_stored)
+    stored_run: u32,
 }
 
 impl std::fmt::Debug for TokenPredictor {
@@ -70,6 +73,7 @@ impl TokenPredictor {
             oracle: None,
             publisher: None,
             escaped: false,
+            stored_run: 0,
         }
     }
 
@@ -181,6 +185,34 @@ impl TokenPredictor {
         }
     }
 
+    /// Skips a stored block's bytes, which need no prediction: only the hash chain carries
+    /// them on, and flush_stored adds them once the chain is next used.
+    fn skip_stored(&mut self, len: u32, input: &mut PreflateInput) {
+        self.stored_run = self.stored_run.saturating_add(len);
+        input.advance(len);
+    }
+
+    /// Hashes the stored bytes skipped just before `input`, each as a literal. Lookups reach
+    /// back a window at most, so when the run spans WARM_UP_BYTES only its end is hashed, into
+    /// an emptied chain: what it held is out of reach.
+    pub(crate) fn flush_stored(&mut self, input: &PreflateInput) {
+        let mut n = std::mem::take(&mut self.stored_run);
+        if n == 0 {
+            return;
+        }
+        if n >= WARM_UP_BYTES {
+            n = WARM_UP_BYTES;
+            self.state.restart_at(input.pos() - u64::from(n));
+        }
+        let mut at = input.rewound(n);
+        while n > 0 {
+            let len = n.min(MAX_UPDATE_HASH_BATCH);
+            self.state.update_hash_each(len, &at);
+            at.advance(len);
+            n -= len;
+        }
+    }
+
     /// see HashChain::start_at
     pub(crate) fn start_at(&mut self, pos: u64) {
         self.state.start_at(pos);
@@ -192,6 +224,7 @@ impl TokenPredictor {
         state: Box<dyn HashChainHolder>,
         publisher: Option<Publisher>,
     ) -> Box<dyn HashChainHolder> {
+        debug_assert!(self.stored_run == 0);
         self.publisher = publisher;
         std::mem::replace(&mut self.state, state)
     }
@@ -199,6 +232,7 @@ impl TokenPredictor {
     /// Refills the hash chain from the dictionary before `plain_text`, as a predictor carried
     /// over from the previous chunk would have it where oracle::position_determined.
     pub(crate) fn warm_up_dictionary(&mut self, plain_text: &PlainText) {
+        debug_assert!(self.stored_run == 0);
         self.state = new_hash_chain_holder(&self.params);
         let mut warm = PreflateInput::new_at_prefix(plain_text);
         self.state.start_at(warm.pos());
@@ -211,6 +245,7 @@ impl TokenPredictor {
     }
 
     pub fn add_missing_previous_hash(&mut self, input: &PreflateInput) {
+        debug_assert!(self.stored_run == 0);
         self.state.add_missing_previous_hash(input);
     }
 
@@ -252,9 +287,9 @@ impl TokenPredictor {
                     65535,
                 );
 
-                for _i in 0..uncompressed.len() {
-                    self.state.update_hash(1, &input);
-                    input.advance(1);
+                self.skip_stored(uncompressed.len() as u32, input);
+                if final_block_in_chunk {
+                    self.flush_stored(input);
                 }
 
                 // last indicator is predicted by reaching the end of the input, although
@@ -298,6 +333,8 @@ impl TokenPredictor {
                 tokens = t
             }
         }
+
+        self.flush_stored(input);
 
         // if the block ends at an unexpected point, or it contains more tokens
         // than expected, we will need to encode the block size
@@ -474,13 +511,9 @@ impl TokenPredictor {
                     return err_exit_code(ExitCode::InvalidDeflate, "Invalid stored block len");
                 }
 
-                let mut uncompressed = Vec::with_capacity(uncompressed_len as usize);
-
-                for _i in 0..uncompressed_len {
-                    uncompressed.push(input.cur_char(0));
-                    self.state.update_hash(1, &input);
-                    input.advance(1);
-                }
+                let uncompressed = input.cur_chars(0)[..uncompressed_len as usize].to_vec();
+                // recreate_blocks_with flushes at the end of the chunk
+                self.skip_stored(uncompressed_len, input);
 
                 let last =
                     codec.decode_correction_bool(CodecCorrection::Last, input.remaining() == 0)?;
@@ -491,7 +524,7 @@ impl TokenPredictor {
                 });
             }
             BT_STATICHUFF | BT_DYNAMICHUFF => {
-                // continue
+                self.flush_stored(input);
             }
             _ => {
                 return err_exit_code(ExitCode::InvalidDeflate, "Invalid block type");
@@ -923,4 +956,167 @@ pub fn test_predictor_incremental() {
 
         plain_text.shrink_to_dictionary();
     }
+}
+
+/// A run of stored bytes skipped and flushed must leave the hash chain finding what hashing
+/// each byte as a literal does, for every hash, add policy and window, whether the run is
+/// short enough to be hashed whole or long enough to restart the chain.
+#[test]
+fn stored_run_predicts_as_hashing_each_byte() {
+    use crate::deflate::deflate_reader::parse_deflate_whole;
+    use crate::estimator::preflate_parameter_estimator::estimate_preflate_parameters;
+    use crate::hash_algorithm::HashAlgorithm;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<T: Copy>(&mut self, v: &[T]) -> T {
+            v[self.next() as usize % v.len()]
+        }
+    }
+    let mut r = Rng(0x9e3779b97f4a7c15);
+
+    let (contents, sample) =
+        parse_deflate_whole(&crate::utils::read_file("compressed_zlib_level6.deflate")).unwrap();
+    let base = estimate_preflate_parameters(&contents, &sample).unwrap();
+    let sample = sample.text();
+
+    let runs = [
+        1,
+        300,
+        20000,
+        WARM_UP_BYTES - 1,
+        WARM_UP_BYTES,
+        WARM_UP_BYTES + 1,
+        70000,
+        200000,
+    ];
+    let mut predictions = 0;
+    for case in 0..48 {
+        let mut params = base;
+        params.hash_algorithm = r.pick(&[
+            HashAlgorithm::Zlib {
+                hash_mask: 0x7fff,
+                hash_shift: 5,
+            },
+            HashAlgorithm::Zlib {
+                hash_mask: 0x1ff,
+                hash_shift: 3,
+            },
+            HashAlgorithm::MiniZFast,
+            HashAlgorithm::Libdeflate4,
+            HashAlgorithm::Libdeflate4Fast,
+            HashAlgorithm::ZlibNG,
+            HashAlgorithm::RandomVector,
+            HashAlgorithm::Crc32cHash,
+        ]);
+        params.add_policy = r.pick(&[
+            DictionaryAddPolicy::AddAll,
+            DictionaryAddPolicy::AddFirst(4),
+            DictionaryAddPolicy::AddFirstAndLast(16),
+            DictionaryAddPolicy::AddFirstExcept4kBoundary,
+            DictionaryAddPolicy::AddFirstWith32KBoundary,
+        ]);
+        params.matching_type = r.pick(&[
+            MatchingType::Greedy,
+            MatchingType::Lazy {
+                good_length: 8,
+                max_lazy: 16,
+            },
+        ]);
+        params.window_bits = r.pick(&[9, 12, 15]);
+        params.very_far_matches_detected = r.next() % 2 == 0;
+        let run = runs[case % runs.len()];
+
+        // text, then the run: noise with copies of the text and of itself, so that matches
+        // reach into it, across it and from past it; then text copying from all of these
+        let mut text = Vec::new();
+        let copy = |text: &mut Vec<u8>, r: &mut Rng, n: usize| {
+            let n = 1 + n % 300;
+            let at = r.next() as usize % (sample.len() - n);
+            text.extend_from_slice(&sample[at..at + n]);
+        };
+        text.extend_from_slice(&sample[..20000]);
+        let run_start = text.len();
+        while text.len() < run_start + run as usize {
+            match r.next() % 3 {
+                0 => {
+                    let n = r.next() as usize;
+                    copy(&mut text, &mut r, n)
+                }
+                1 if text.len() > 300 => {
+                    let at = text.len() - 300 - r.next() as usize % 40000.min(text.len() - 300);
+                    text.extend_from_within(at..at + 1 + r.next() as usize % 299);
+                }
+                _ => text.extend((0..r.next() % 500).map(|_| r.next() as u8)),
+            }
+        }
+        text.truncate(run_start + run as usize);
+        let run_end = text.len();
+        // copies from the far end of the window first, where a chain rebuilt too short ends
+        let window = 1usize << params.window_bits;
+        while text.len() < run_end + 2000 && text.len() > window {
+            let at = text.len() - window + r.next() as usize % 64;
+            text.extend_from_within(at..at + 3 + r.next() as usize % 40);
+        }
+        // past the window, and past where the run ends if the tokens overshoot run_start
+        while text.len() < run_end + 40000 {
+            if r.next() % 2 == 0 {
+                let n = r.next() as usize;
+                copy(&mut text, &mut r, n);
+            } else {
+                let at = text.len() - 300 - r.next() as usize % 50000.min(text.len() - 300);
+                text.extend_from_within(at..at + 1 + r.next() as usize % 299);
+            }
+        }
+        let plain = PlainText::new_with_data(text);
+
+        let mut a = TokenPredictor::new(&params);
+        let mut b = TokenPredictor::new(&params);
+        let mut ia = PreflateInput::new(&plain);
+        let mut ib = PreflateInput::new(&plain);
+        while ia.pos() < run_start as u64 {
+            let t = a.predict_token(&ia);
+            b.predict_token(&ib);
+            a.commit_token(&t, &mut ia);
+            b.commit_token(&t, &mut ib);
+        }
+        // a block ends where the tokens do, at or a match past run_start
+        a.pending_reference = None;
+        b.pending_reference = None;
+        let mut left = run;
+        while left > 0 {
+            // stored blocks of any length, one after another
+            let len = left.min(1 + (r.next() % 40000) as u32);
+            for _ in 0..len {
+                a.commit_token(&DeflateToken::Literal(ia.cur_char(0)), &mut ia);
+            }
+            b.skip_stored(len, &mut ib);
+            left -= len;
+        }
+        b.flush_stored(&ib);
+        assert_eq!(ia.pos(), ib.pos());
+
+        while ia.remaining() > 0 {
+            let t = a.predict_token(&ia);
+            assert_eq!(t, b.predict_token(&ib), "case {case} at {}", ia.pos());
+            if let DeflateToken::Reference(target) = t {
+                assert_eq!(
+                    a.state.calculate_hops(&target, &ia).ok(),
+                    b.state.calculate_hops(&target, &ib).ok(),
+                    "case {case} at {}",
+                    ia.pos()
+                );
+            }
+            a.commit_token(&t, &mut ia);
+            b.commit_token(&t, &mut ib);
+            predictions += 1;
+        }
+    }
+    assert!(predictions > 1_000_000, "{predictions}");
 }

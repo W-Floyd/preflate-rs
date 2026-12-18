@@ -7,6 +7,7 @@
 use crate::bit_helper::DebugHash;
 use crate::deflate::deflate_constants::{MAX_MATCH, MIN_LOOKAHEAD, MIN_MATCH};
 use crate::deflate::deflate_token::DeflateTokenReference;
+use crate::estimator::add_policy_estimator::DictionaryAddPolicy;
 use crate::estimator::preflate_parameter_estimator::{PreflateStrategy, TokenPredictorParameters};
 use crate::hash_algorithm::{
     Crc32cHash, HashAlgorithm, HashImplementation, LibdeflateHash4, LibdeflateHash4Fast, MiniZHash,
@@ -146,6 +147,9 @@ pub trait HashChainHolder: Send {
     /// If this is a literal, then the update policy is to add all the bytes to the dictionary.
     fn update_hash(&mut self, length: u32, input: &PreflateInput);
 
+    /// Adds `length` positions as that many literals would, at most MAX_UPDATE_HASH_BATCH.
+    fn update_hash_each(&mut self, length: u32, input: &PreflateInput);
+
     /// searches the hash chain for a given match, returns the longest result found if any
     ///
     /// prev_len is the length of the previous match. We won't match anything shorter than that.
@@ -179,6 +183,9 @@ pub trait HashChainHolder: Send {
     /// see HashChain::start_at
     fn start_at(&mut self, pos: u64);
 
+    /// see HashChain::restart_at
+    fn restart_at(&mut self, pos: u64);
+
     /// debugging function to verify that the hash chain is correct
     #[allow(dead_code)]
     fn verify_hash(&self, _dist: Option<DeflateTokenReference>);
@@ -190,6 +197,8 @@ pub trait HashChainHolder: Send {
 /// being used (for example the file is stored or huffman only encoded)
 impl HashChainHolder for () {
     fn update_hash(&mut self, _length: u32, _input: &PreflateInput) {}
+
+    fn update_hash_each(&mut self, _length: u32, _input: &PreflateInput) {}
 
     fn match_token_0(
         &self,
@@ -228,6 +237,8 @@ impl HashChainHolder for () {
 
     fn start_at(&mut self, _pos: u64) {}
 
+    fn restart_at(&mut self, _pos: u64) {}
+
     fn verify_hash(&self, _dist: Option<DeflateTokenReference>) {}
 
     fn checksum(&self, _checksum: &mut DebugHash) {}
@@ -243,6 +254,28 @@ struct HashChainHolderImpl<H: HashChain> {
 impl<H: HashChain + Send + 'static> HashChainHolder for HashChainHolderImpl<H> {
     fn start_at(&mut self, pos: u64) {
         self.hash.start_at(pos);
+    }
+
+    fn restart_at(&mut self, pos: u64) {
+        self.hash.restart_at(pos);
+    }
+
+    fn update_hash_each(&mut self, length: u32, input: &PreflateInput) {
+        debug_assert!(length <= MAX_UPDATE_HASH_BATCH);
+
+        if self.params.add_policy == DictionaryAddPolicy::AddFirstExcept4kBoundary {
+            for i in 0..length {
+                self.params.add_policy.update_hash(
+                    input.cur_chars(i as i32),
+                    input.pos() + u64::from(i),
+                    1,
+                    |input, pos, length| self.hash.update_hash(input, pos, length),
+                );
+            }
+        } else {
+            self.hash
+                .update_hash(input.cur_chars(0), input.pos(), length);
+        }
     }
 
     fn update_hash(&mut self, length: u32, input: &PreflateInput) {

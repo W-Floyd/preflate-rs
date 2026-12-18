@@ -242,5 +242,7 @@ impl<H: HashImplementation, const SECONDARY: bool> HashChain for LinkChain<H, SE
 
     fn start_at(&mut self, _pos: u64) {}
 
+    fn restart_at(&mut self, _pos: u64) {}
+
     fn checksum(&self, _checksum: &mut DebugHash) {}
 }

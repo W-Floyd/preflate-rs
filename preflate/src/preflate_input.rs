@@ -241,6 +241,15 @@ impl<'a> PreflateInput<'a> {
         )
     }
 
+    /// The same input `n` bytes back.
+    pub(crate) fn rewound(&self, n: u32) -> Self {
+        debug_assert!(n <= self.pos as u32);
+        PreflateInput {
+            data: self.data,
+            pos: self.pos - n as i32,
+        }
+    }
+
     pub(crate) fn available_history(&self) -> u32 {
         self.pos as u32
     }

@@ -1823,6 +1823,7 @@ fn recreate_blocks_with<D: PredictionDecoder>(
                     "Chunk leaves plaintext unconsumed",
                 ));
             }
+            token_predictor.flush_stored(input);
             break;
         }
     }

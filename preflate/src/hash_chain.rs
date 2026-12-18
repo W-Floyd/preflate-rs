@@ -70,6 +70,11 @@ struct HashTable {
 }
 
 impl HashTable {
+    fn clear(&mut self) {
+        self.head.fill(InternalPosition::default());
+        self.prev.fill(InternalPosition::default());
+    }
+
     #[inline]
     fn get_head(&self, h: u16) -> InternalPosition {
         self.head[usize::from(h)]
@@ -147,6 +152,9 @@ pub trait HashChain {
     /// window before a position finds the same matches there as one filled from 0.
     fn start_at(&mut self, pos: u64);
 
+    /// Empties the chain and starts it at `pos` as start_at does.
+    fn restart_at(&mut self, pos: u64);
+
     fn checksum(&self, checksum: &mut DebugHash);
 }
 
@@ -181,6 +189,11 @@ impl<H: HashImplementation> HashChainDefault<H> {
 impl<H: HashImplementation> HashChain for HashChainDefault<H> {
     fn start_at(&mut self, pos: u64) {
         self.total_shift = pos as i64 - 8;
+    }
+
+    fn restart_at(&mut self, pos: u64) {
+        self.hash_table.clear();
+        self.start_at(pos);
     }
 
     #[inline]
@@ -293,6 +306,12 @@ const LIBFLATE_HASH_4: LibdeflateHash4 = LibdeflateHash4 {};
 impl HashChain for HashChainLibflate4 {
     fn start_at(&mut self, pos: u64) {
         self.total_shift = pos as i64 - 8;
+    }
+
+    fn restart_at(&mut self, pos: u64) {
+        self.hash_table.clear();
+        self.hash_table_3.clear();
+        self.start_at(pos);
     }
 
     fn iterate<'a, const OFFSET: u32>(

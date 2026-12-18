@@ -158,13 +158,16 @@ fn charge_prediction_effort(
 #[derive(Debug)]
 pub struct PreflateStreamProcessor {
     predictor: Option<TokenPredictor>,
-    validator: Option<RecreateStreamProcessor>,
+    validator: Option<Validator>,
     parser: DeflateParser,
     max_chain_length: u32,
     correction_limit: usize,
     remaining_effort: Option<u64>,
     parallel: bool,
     plain_text_limit: usize,
+    /// corrupts the corrections the background validator is given, to test that it fails
+    #[cfg(test)]
+    corrupt_check: bool,
 }
 
 impl PreflateStreamProcessor {
@@ -180,11 +183,11 @@ impl PreflateStreamProcessor {
             remaining_effort: config.compression_effort_limit,
             parallel: config.parallel,
             plain_text_limit: config.plain_text_limit,
-            validator: if config.verify_compression {
-                Some(RecreateStreamProcessor::with_config(*config))
-            } else {
-                None
-            },
+            validator: config
+                .verify_compression
+                .then(|| Validator::new(RecreateStreamProcessor::with_config(*config))),
+            #[cfg(test)]
+            corrupt_check: false,
         }
     }
 
@@ -252,6 +255,7 @@ impl PreflateStreamProcessor {
         warm_up(&mut predictor, &contents.blocks, warm_from, &mut input);
         // the validator recompresses each chunk as recreation would: warmed alike
         let validator = self.validator.as_ref().map(|v| {
+            let config = v.config();
             let mut p = TokenPredictor::new(&params);
             warm_up(
                 &mut p,
@@ -259,7 +263,7 @@ impl PreflateStreamProcessor {
                 warm_from,
                 &mut PreflateInput::new(plain_text),
             );
-            (v.config, p)
+            (config, p)
         });
         self.predictor = Some(predictor);
         self.parser.shrink_to_dictionary();
@@ -271,16 +275,27 @@ impl PreflateStreamProcessor {
                 0
             };
             let text = self.parser.plain_text();
-            self.validator = Some(RecreateStreamProcessor::resumed(
+            self.validator = Some(Validator::new(RecreateStreamProcessor::resumed(
                 config,
                 p,
                 text.prefix(),
                 text.total_length(),
                 boundary,
                 skip,
-            ));
+            )));
         }
         Ok(contents.compressed_size)
+    }
+
+    /// Waits for the checks of every chunk analyzed so far and returns the first failure.
+    /// With verify_in_background, call it before using the corrections of an analyzer that
+    /// stops short of the stream's end; the call that finishes the stream does it itself.
+    /// Dropping the analyzer instead skips the checks still queued.
+    pub fn finish_verification(&mut self) -> Result<()> {
+        match &mut self.validator {
+            Some(Validator::Background(v)) => v.finish(),
+            _ => Ok(()),
+        }
     }
 
     pub fn plain_text(&self) -> &PlainText {
@@ -377,6 +392,10 @@ impl PreflateStreamProcessor {
         compressed_data: &[u8],
         effort: &mut Option<u64>,
     ) -> Result<PreflateStreamChunkResult> {
+        // a chunk checked in the background fails the call after it
+        if let Some(Validator::Background(v)) = &mut self.validator {
+            v.poll()?;
+        }
         let (mut contents, overlapped) = if self.predictor.is_some() && self.can_overlap(effort) {
             let (contents, cabac_encoded) = self.parse_and_predict(compressed_data, effort)?;
             (contents, Some(cabac_encoded))
@@ -428,31 +447,11 @@ impl PreflateStreamProcessor {
                 ));
             }
 
-            if let Some(validator) = &mut self.validator {
-                let (recompressed, _rec_blocks) = validator.recompress(
-                    &mut Cursor::new(self.parser.plain_text().text()),
-                    &cabac_encoded,
-                )?;
-
-                #[cfg(test)]
-                for i in 0..contents.blocks.len() {
-                    crate::utils::assert_block_eq(&contents.blocks[i], &_rec_blocks[i]);
-                }
-
-                // we should always succeed here in test code
-                #[cfg(test)]
-                crate::utils::assert_eq_array(
-                    &recompressed,
-                    &compressed_data[..contents.compressed_size],
-                );
-
-                if recompressed[..] != compressed_data[..contents.compressed_size] {
-                    return Err(PreflateError::new(
-                        ExitCode::RoundtripMismatch,
-                        "recompressed data does not match original",
-                    ));
-                }
-            }
+            self.validate(
+                &cabac_encoded,
+                &compressed_data[..contents.compressed_size],
+                &contents,
+            )?;
 
             Ok(PreflateStreamChunkResult {
                 corrections: cabac_encoded,
@@ -503,31 +502,11 @@ impl PreflateStreamProcessor {
 
             self.predictor = Some(token_predictor);
 
-            if let Some(validator) = &mut self.validator {
-                let (recompressed, _rec_blocks) = validator.recompress(
-                    &mut Cursor::new(self.parser.plain_text().text()),
-                    &reconstruction_data,
-                )?;
-
-                #[cfg(test)]
-                for i in 0..contents.blocks.len() {
-                    crate::utils::assert_block_eq(&contents.blocks[i], &_rec_blocks[i]);
-                }
-
-                // we should always succeed here in test code
-                #[cfg(test)]
-                crate::utils::assert_eq_array(
-                    &recompressed,
-                    &compressed_data[..contents.compressed_size],
-                );
-
-                if recompressed[..] != compressed_data[..contents.compressed_size] {
-                    return Err(PreflateError::new(
-                        ExitCode::RoundtripMismatch,
-                        "recompressed data does not match original",
-                    ));
-                }
-            }
+            self.validate(
+                &reconstruction_data,
+                &compressed_data[..contents.compressed_size],
+                &contents,
+            )?;
 
             Ok(PreflateStreamChunkResult {
                 corrections: reconstruction_data,
@@ -535,6 +514,60 @@ impl PreflateStreamProcessor {
                 parameters: Some(params),
                 blocks: contents.blocks,
             })
+        }
+    }
+
+    /// Recompresses the chunk just analyzed from its corrections, as recreation would, and
+    /// requires the stream's bytes back: here, or on the validator's thread, whose failures
+    /// come back by the call that reports the stream done.
+    fn validate(
+        &mut self,
+        corrections: &[u8],
+        compressed: &[u8],
+        _contents: &DeflateContents,
+    ) -> Result<()> {
+        let text = self.parser.plain_text().text();
+        match &mut self.validator {
+            None => Ok(()),
+            Some(Validator::Inline(validator)) => {
+                let (recompressed, _rec_blocks) =
+                    validator.recompress(&mut Cursor::new(text), corrections)?;
+
+                #[cfg(test)]
+                for i in 0.._contents.blocks.len() {
+                    crate::utils::assert_block_eq(&_contents.blocks[i], &_rec_blocks[i]);
+                }
+
+                // we should always succeed here in test code
+                #[cfg(test)]
+                crate::utils::assert_eq_array(&recompressed, compressed);
+
+                if recompressed[..] != compressed[..] {
+                    return Err(PreflateError::new(
+                        ExitCode::RoundtripMismatch,
+                        "recompressed data does not match original",
+                    ));
+                }
+                Ok(())
+            }
+            Some(Validator::Background(v)) => {
+                #[allow(unused_mut)]
+                let mut corrections = corrections.to_vec();
+                #[cfg(test)]
+                if self.corrupt_check {
+                    let i = corrections.len() / 2;
+                    corrections[i] ^= 0x55;
+                }
+                v.submit(CheckJob {
+                    plain_text: text.to_vec(),
+                    corrections,
+                    compressed: compressed.to_vec(),
+                })?;
+                if self.parser.is_done() {
+                    v.finish()?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -943,6 +976,182 @@ pub fn preflate_whole_deflate_stream(
     let r = state.decompress(compressed_data)?;
 
     Ok((r, state.parser.detach_plain_text()))
+}
+
+/// The recreator that checks each analyzed chunk, on the analyzing thread or its own.
+#[derive(Debug)]
+enum Validator {
+    Inline(RecreateStreamProcessor),
+    Background(BackgroundValidator),
+}
+
+impl Validator {
+    fn new(recreator: RecreateStreamProcessor) -> Self {
+        if recreator.config.verify_in_background {
+            Validator::Background(BackgroundValidator::new(recreator))
+        } else {
+            Validator::Inline(recreator)
+        }
+    }
+
+    fn config(&self) -> PreflateConfig {
+        match self {
+            Validator::Inline(r) => r.config,
+            Validator::Background(v) => v.config,
+        }
+    }
+}
+
+/// A chunk to check: recompressed from its plain text and corrections, it must give
+/// `compressed`.
+struct CheckJob {
+    plain_text: Vec<u8>,
+    corrections: Vec<u8>,
+    compressed: Vec<u8>,
+}
+
+/// Checks chunks in order on a thread of its own, one chunk behind the analysis. The first
+/// failure is kept and returned by every call after.
+#[derive(Debug)]
+struct BackgroundValidator {
+    config: PreflateConfig,
+    jobs: Option<mpsc::SyncSender<CheckJob>>,
+    results: mpsc::Receiver<Result<()>>,
+    pending: usize,
+    failed: Option<PreflateError>,
+    /// set when dropped, so that chunks not yet checked are skipped
+    abort: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundValidator {
+    fn new(mut recreator: RecreateStreamProcessor) -> Self {
+        let config = recreator.config;
+        let (jobs, job_rx) = mpsc::sync_channel::<CheckJob>(1);
+        let (result_tx, results) = mpsc::channel();
+        let abort = Arc::new(AtomicBool::new(false));
+        let stop = abort.clone();
+        let thread = std::thread::spawn(move || {
+            let mut failed = false;
+            for job in job_rx {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // after a failure the recreator's state is not the stream's: fail the rest
+                let r = if failed {
+                    Err(PreflateError::new(
+                        ExitCode::RoundtripMismatch,
+                        "an earlier chunk failed its check",
+                    ))
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        check(&mut recreator, &job)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(PreflateError::new(
+                            ExitCode::AssertionFailure,
+                            "recompression panicked",
+                        ))
+                    })
+                };
+                failed |= r.is_err();
+                if result_tx.send(r).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            config,
+            jobs: Some(jobs),
+            results,
+            pending: 0,
+            failed: None,
+            abort,
+            thread: Some(thread),
+        }
+    }
+
+    fn take(&mut self, r: std::result::Result<Result<()>, mpsc::RecvError>) {
+        self.pending -= 1;
+        let r = r.unwrap_or_else(|_| {
+            Err(PreflateError::new(
+                ExitCode::AssertionFailure,
+                "validator thread ended",
+            ))
+        });
+        if let Err(e) = r {
+            self.failed.get_or_insert(e);
+        }
+    }
+
+    /// The first failure of the chunks checked so far, without waiting.
+    fn poll(&mut self) -> Result<()> {
+        while self.pending > 0 {
+            match self.results.try_recv() {
+                Ok(r) => self.take(Ok(r)),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => self.take(Err(mpsc::RecvError)),
+            }
+        }
+        match &self.failed {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Queues a chunk once the one before is checked: a failure comes back from the call
+    /// after the chunk's own, and one chunk's copies are held.
+    fn submit(&mut self, job: CheckJob) -> Result<()> {
+        self.finish()?;
+        if self.jobs.as_ref().unwrap().send(job).is_err() {
+            return Err(PreflateError::new(
+                ExitCode::AssertionFailure,
+                "validator thread ended",
+            ));
+        }
+        self.pending += 1;
+        Ok(())
+    }
+
+    /// Waits until every chunk queued is checked.
+    fn finish(&mut self) -> Result<()> {
+        while self.pending > 0 {
+            let r = self.results.recv();
+            self.take(r);
+        }
+        self.poll()
+    }
+}
+
+impl Drop for BackgroundValidator {
+    fn drop(&mut self) {
+        // the chunk being checked finishes; those queued behind it are skipped
+        self.abort.store(true, Ordering::Relaxed);
+        self.jobs = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn check(recreator: &mut RecreateStreamProcessor, job: &CheckJob) -> Result<()> {
+    let (recompressed, _) =
+        recreator.recompress(&mut Cursor::new(&job.plain_text), &job.corrections)?;
+    if recompressed != job.compressed {
+        let at = recompressed
+            .iter()
+            .zip(&job.compressed)
+            .position(|(a, b)| a != b)
+            .unwrap_or(recompressed.len().min(job.compressed.len()));
+        return Err(PreflateError::new(
+            ExitCode::RoundtripMismatch,
+            format!(
+                "recompressed data does not match original at byte {at} of {}",
+                job.compressed.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// recreates the original deflate stream, piece-by-piece
@@ -2200,13 +2409,15 @@ fn verify_resume_matches_sequential() {
         .chain((1..=4).map(|l| format!("compressed_zlibng_level{l}.deflate")))
         .chain(["compressed_minizoxide_level1.deflate".to_string()]);
     let mut resumed = 0;
-    for name in names {
+    for (name, background) in names.flat_map(|n| [(n.clone(), false), (n, true)]) {
         let v = read_file(&name);
         // verified on both sides: a resumed processor's validator recompresses each chunk
-        // from a recreator warmed alike, and test builds assert it gives the stream's bytes
+        // from a recreator warmed alike, and gives the stream's bytes (asserted in test
+        // builds when inline, a failure by finish_verification in the background)
         let config = PreflateConfig {
             plain_text_limit: 64 << 10,
             verify_compression: true,
+            verify_in_background: background,
             ..PreflateConfig::default()
         };
         let mut seq = PreflateStreamProcessor::new(&config);
@@ -2261,6 +2472,7 @@ fn verify_resume_matches_sequential() {
                 "{name}: warm-up ends where chunk {k} begins"
             );
             let got = r.decompress(&v[chunks[k].byte..]).unwrap();
+            r.finish_verification().unwrap();
             assert!(
                 got.corrections == chunks[k].corrections,
                 "{name}: chunk {k} of {}",
@@ -2269,8 +2481,65 @@ fn verify_resume_matches_sequential() {
             resumed += 1;
         }
     }
-    assert!(resumed >= 90, "only {resumed} chunks resumed");
+    assert!(resumed >= 180, "only {resumed} chunks resumed");
     eprintln!("{resumed} chunks resumed");
+}
+
+/// A chunk that fails its check in the background fails the call for the next chunk, or the
+/// one that finishes the stream, or finish_verification; dropping an analyzer with a check
+/// pending neither hangs nor leaks the thread.
+#[test]
+fn verify_in_background_reports_mismatch() {
+    let v = crate::utils::read_file("compressed_zlib_level6.deflate");
+    let config = PreflateConfig {
+        plain_text_limit: 64 << 10,
+        verify_compression: true,
+        verify_in_background: true,
+        ..PreflateConfig::default()
+    };
+    let analyze = |corrupt: Option<usize>, stop: Option<usize>| {
+        let mut p = PreflateStreamProcessor::new(&config);
+        let (mut at, mut k) = (0, 0);
+        loop {
+            p.corrupt_check = corrupt == Some(k);
+            match p.decompress(&v[at..]) {
+                Err(e) => return (k, Some(e)),
+                Ok(r) => at += r.compressed_size,
+            }
+            // the call that finishes the stream has waited for every check itself
+            if p.is_done() {
+                return (k, None);
+            }
+            if stop == Some(k) {
+                return (k, p.finish_verification().err());
+            }
+            p.shrink_to_dictionary();
+            k += 1;
+        }
+    };
+    let (last, e) = analyze(None, None);
+    eprintln!("{} chunks", last + 1);
+    assert!(e.is_none() && last >= 3, "{last} {e:?}");
+    for bad in 0..=last {
+        // the stream never finishes, nor does a group stopped at the bad chunk check out
+        let (k, e) = analyze(Some(bad), None);
+        assert!(
+            e.is_some() && (bad..=bad + 1).contains(&k),
+            "chunk {bad}: {k} {e:?}"
+        );
+        let (_, e) = analyze(Some(bad), Some(bad));
+        assert!(e.is_some(), "chunk {bad} stopped there");
+    }
+    // dropped with checks queued
+    for stop in 0..last {
+        let mut p = PreflateStreamProcessor::new(&config);
+        let mut at = 0;
+        for _ in 0..=stop {
+            at += p.decompress(&v[at..]).unwrap().compressed_size;
+            p.shrink_to_dictionary();
+        }
+        drop(p);
+    }
 }
 
 /// Recreation resumed at any chunk of a position-determined stream, given the stream's first

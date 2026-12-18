@@ -79,6 +79,13 @@ pub struct PreflateConfig {
     /// verification of the data.
     pub verify_compression: bool,
 
+    /// With verify_compression, check each chunk on a thread of its own while the next is
+    /// analyzed. A chunk that fails then fails the call for the next chunk instead of its
+    /// own; the call that finishes the stream, and finish_verification, wait for every check.
+    /// So use a chunk's corrections only once the next call, or one of those, succeeded.
+    /// Same work, less wall time when cores are idle.
+    pub verify_in_background: bool,
+
     /// Analyze and recreate large chunks on worker threads. The output does not depend on it.
     pub parallel: bool,
 }
@@ -91,6 +98,7 @@ impl Default for PreflateConfig {
             plain_text_limit: 128 * 1024 * 1024,
             correction_limit: 128 * 1024 * 1024,
             verify_compression: true,
+            verify_in_background: false,
             parallel: true,
         }
     }
